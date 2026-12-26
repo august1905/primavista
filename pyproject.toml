@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=83"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "primavista"
+description = "Reads pictures of printed sheet music into MusicXML"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dynamic = ["version"]
+dependencies = [
+    "numpy>=1.26",
+    "opencv-python>=4.8.1.78",
+    "Pillow>=13",
+    "safetensors>=0.4.3",
+    "torch>=2.13",
+]
+
+[project.optional-dependencies]
+pdf = ["pypdfium2>=4.20"]
+dev = ["pytest>=9.0.3", "music21>=9.1"]
+train = ["verovio", "resvg_py", "lxml", "music21>=9.1"]
+
+[project.scripts]
+primavista = "primavista.cli:main"
+
+[tool.setuptools]
+packages = ["primavista"]
+
+[tool.setuptools.dynamic]
+version = { attr = "primavista.__version__" }
+
+[tool.setuptools.package-data]
+primavista = ["models/*.safetensors"]

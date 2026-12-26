@@ -1,0 +1,232 @@
+# Training primavista
+
+Nothing here is needed to read music. It makes the training data and trains the
+network; training needs an NVIDIA GPU (a laptop 4070 was used).
+
+    pip install -e ".[train,dev]"
+    cd train
+    python corpus.py index                  # once: list the pieces music21 comes with
+    python make_data.py train --count 40000 # about 2 hours with 12 processes, 5 GB
+    python make_data.py val --count 1000
+    python make_data.py bench               # 300 test images
+    python repair.py train --manifest       # redraw what the checks flagged
+    python train_reader.py --run r1 --steps 60000 --bs 16
+    python eval_reader.py --ckpt ../data/runs/r1/best.safetensors
+    python eval_notes.py                    # notes and bars, with the shipped model
+
+Data goes to `data/` next to this folder, or to `$PRIMAVISTA_DATA`. Text fonts
+come from the Windows font folder, or `$PRIMAVISTA_FONTS`. The music fonts that
+draw notes inside text (Leland, Bravura, ...) go in `data/fonts/` as `.ttf`.
+
+`train_reader.py --resume` reads `last_state.pth` from your own run folder.
+
+| file | purpose |
+|---|---|
+| `scoregen.py` | makes up piano scores, as MEI |
+| `corpus.py` | excerpts of the pieces that come with music21 |
+| `meisem.py` | what a score means: exact notes, onsets and lengths |
+| `taxonomy.py` | the symbol classes and mask bits |
+| `render.py` | draws a score with Verovio, with the place of every symbol |
+| `checks.py`, `repair.py` | check every sample, redraw bad ones |
+| `degrade.py` | makes clean images look like video frames or old prints |
+| `reader_data.py`, `train_reader.py`, `eval_reader.py` | the network |
+| `eval_notes.py`, `scoring.py`, `musicxml_events.py` | score the finished music |
+
+## Where the training music came from
+
+About 85% was made up by `scoregen.py`. The other 15% are excerpts of the corpus
+that comes with [music21](https://github.com/cuthbertLab/music21): mostly Bach
+chorales, string quartets, Renaissance music and folk tunes. The music itself is
+old, but some of those encodings have their own terms, and some of them restrict
+commercial use. The corpus is not in this repository. If that matters to you,
+train with `make_data.py train --only gen`.
+
+## How a sample is made
+
+1. A score: `scoregen.generate(seed)` (85 %) or `corpus.excerpt(i, rng)` (15 %).
+2. `render.random_options` picks the engraving: font (Leipzig, Bravura,
+   Leland, Petaluma, Gootville, in rotation), page width 1300-3300 px at
+   20 px/space, margins, staff and system spacing, linear/non-linear
+   spacing, line widths (staff, stem, barline, thick barline, ledger,
+   ledger extension), beam slope, French beams, grace size, tie/slur
+   thickness, bracket/hairpin/ottava/ending line widths, lyric size,
+   fingering size, multi-rest style, ottava symbols, vertical justification,
+   and the text font (Times New Roman, Georgia, Palatino, Garamond, Bookman,
+   Century, Cambria, Constantia, Arial, Calibri).
+3. Verovio lays out the pages; each page SVG is walked once (`render.Page`):
+   every drawn primitive gets a mask class, glyphs get exact boxes from the
+   SMuFL metrics of the font (`verovio/data/<font>.xml`), lines are kept as
+   geometry.
+4. resvg rasterizes the page at exactly 20 px per staff space: the
+   anti-aliased image, 5 mask passes (3 classes per pass in separate colour
+   channels with multiply blending, so overlapping classes keep all their
+   bits; a pixel gets a class when that class covers >= 35 % of it) and a
+   flat-colour pass that gives every text its own colour (text boxes).
+5. Each system is cut out with `staves.canonicalize`'s math
+   (staff bands at the song layout's fixed positions; the layout's staff gap
+   is the page's median gap clamped to 4..13 spaces, 15 % of pages jittered
+   by up to 1.5 spaces; the band reaches 8.5 spaces above / 6.5 below or the
+   midpoint to the neighbouring system, so neighbours intrude as on
+   a real page). `render.bands` replicates the band geometry and every sample is
+   asserted pixel-identical to `staves.canonicalize` run on the
+   same page (staff positions are analytic: S = 20, f = 1, so every band is
+   an integer translation and the ground truth moves exactly with it).
+6. `checks.check` runs on every sample (results in the json and manifest).
+
+Degradation is NOT baked into train/val: `degrade.degrade(img, rng, kind,
+mask)` runs in the data loader. Every kind returns an image on the same
+pixel grid, so all geometry and masks stay valid:
+
+- `video`: paper tint/texture, 0-2 player overlays (cursor line with or
+  without arrowhead, an erased cursor (white strip with grey edges),
+  translucent or colour-removed highlight box), resampled through the
+  video's native staff spacing (9-24 px, mostly 9-17) with blur, noise and
+  JPEG (quality 18-92, sometimes double-compressed on a shifted grid), gamma,
+  then the same level normalization (85 %).
+- `scan`: ink spread or thinning, bleed, broken staff lines, paper and
+  uneven light, speckle, holes, sub-pixel warp (<= 0.3 px), resampling,
+  optional binarization (threshold 140-200), gamma, level normalization.
+- `clean`: unchanged.
+
+Bench images are degraded once with fixed seeds.
+
+## Files per sample
+
+- `NNNNNN.png` - uint8 grayscale, 0 = ink, 255 = paper, 20 px per staff space,
+  height = the layout height (`8.5 + 4 + gap + 4 + 6.5` spaces for two staves).
+- `NNNNNN.mask.png` - uint16 PNG, pixel = OR of `1 << bit` (bits below).
+- `NNNNNN.json` - ground truth (below).
+- bench only: `NNNN.png` is the degraded image, `NNNN.clean.png` the clean one,
+  `NNNN.mask.png` includes bit 15 for synthetic cursor/highlight pixels.
+
+## Mask bits (`taxonomy.MASK_BITS`)
+
+| bit | class | painted by |
+|---|---|---|
+| 0 | staff_line | staff lines |
+| 1 | ledger_line | ledger lines (notes and rests) |
+| 2 | stem | stems |
+| 3 | beam | beam polygons |
+| 4 | barline_thin | thin barlines, system start line |
+| 5 | barline_thick | thick barlines |
+| 6 | tie | ties |
+| 7 | slur | slurs |
+| 8 | tuplet_bracket | tuplet brackets |
+| 9 | ending_bracket | volta brackets |
+| 10 | ottava_line | 8va/8vb/15ma dashed lines and hooks |
+| 11 | text | chord symbols, lyrics (+ hyphens), tempo, fingering, measure numbers, ending labels, words, text dynamics |
+| 12 | notehead_any | all noteheads (normal and grace) |
+| 13 | other_symbol | every other glyph or line: clefs, accidentals, key/time signatures, rests, flags, dots, articulations, dynamics glyphs, hairpins, pedal marks, brace/bracket, arpeggio, ornaments, tremolo, grace slash, tuplet numbers, ottava numbers, repeat dots |
+| 14 | grace | any pixel of a grace-note element (head, stem, flag, slash, accidental, dot, grace-only beams), on top of its own class bit |
+| 15 | cursor_or_noise | pixels changed by synthetic cursors / highlight boxes / erasures (only set by `degrade.py`, never in clean train/val masks) |
+
+## Object classes (`taxonomy.CLASSES`, ids are stable, append only)
+
+```
+ 0 notehead_black   1 notehead_half    2 notehead_whole   3 notehead_breve   4 notehead_x
+ 5 notehead_small_black  6 notehead_small_half  7 notehead_small_whole
+ 8 rest_whole   9 rest_half  10 rest_quarter  11 rest_8th  12 rest_16th  13 rest_32nd  14 rest_64th  15 rest_multi
+16 acc_sharp   17 acc_flat   18 acc_natural   19 acc_double_sharp   20 acc_double_flat
+21 clef_G  22 clef_F  23 clef_C  24 clef_G8vb  25 clef_G8va  26 clef_F8vb  27 clef_perc
+28-37 ts_0..ts_9   38 ts_common   39 ts_cut
+40 dot_augmentation   41 dot_staccato
+42 flag_8th_up  43 flag_8th_down  44 flag_16th_up  45 flag_16th_down  46 flag_32nd_up  47 flag_32nd_down
+48 flag_64th_up  49 flag_64th_down   50 grace_slash
+51 tuplet_2  52 tuplet_3  53 tuplet_4  54 tuplet_5  55 tuplet_6  56 tuplet_7  57 tuplet_9  58 tuplet_other
+59 ottava_8va  60 ottava_8vb  61 ottava_15ma  62 ottava_15mb
+63 fermata  64 arpeggio  65 trill  66 ornament_other  67 accent  68 tenuto  69 marcato  70 artic_other
+71 repeat_dots  72 segno  73 coda  74 ending_number  75 tremolo  76 measure_number
+77 dynamic  78 pedal_mark  79 fingering  80 brace  81 breath_caesura
+82 chord_symbol  83 lyric  84 tempo_text  85 text_other  86 hairpin
+87 parenthesis  88 bracket
+```
+
+Object flags: `keysig` (accidental of a key signature), `cautionary`,
+`small` (grace accidental/flag), `change` (mid-system clef), `mrest`
+(whole-bar rest), `ratio` (tuplet written n:m), `num` (tuplet number),
+`foreign` (belongs to a neighbouring system that intrudes into the band),
+`clipped` (the visible fraction of the glyph, present only when < 0.98), `split` (box crosses the band boundary
+between two staves).
+
+## Ground-truth json
+
+All coordinates are continuous pixel coordinates of the image: pixel
+(row r, column c) covers `[c, c+1) x [r, r+1)`. Durations and onsets are exact
+fractions of a quarter note written as strings (`"3/2"`), onsets relative to
+the start of the bar; graces have `dur "0"` and the onset of the note they
+precede. Staff indices are 0-based (0 = top staff of the system).
+
+```
+version, size [H, W]
+source     {kind gen|corpus, seed, style | path, group, layout, bars, page, system, n_systems_page, n_pages}
+render     {font, text_font, all Verovio options used}
+layout     {n_staves, gaps (spaces), tops (px of each staff's top line), S: 20,
+            cut: {x0 (page px of column 0), bands [[up, lo, y_dst] per staff]}}
+staves     [{index, n, lines [5 y, top->bottom], x0, x1, line_width}]
+objects    [{cls, name, bbox [x0,y0,x1,y1], c [cx,cy], owner (MEI/SVG id), staff?, flags...,
+             text (texts only)}]
+stems      [{x, y0, y1, w, owner (note or chord id), grace?, foreign?}]
+beams      [{poly [[x,y]x4], beam (id), level (0 = outermost), covers [note/chord ids whose stems it spans]}]
+barlines   [{x, y0, y1, w, kind thin|thick, measure}]
+ledgers    [{x0, x1, y, w, staff}]
+ties/slurs [{id, start, end (note ids), p0, p1 (end points or null if cut), bbox}]
+tuplet_brackets / ottava_lines / ending_brackets  [{pts [[x,y]...], owner, w}]
+measures   [{index (bar index in the score), id, n (printed number), bars (multi-rest count), meter [count, unit, sym],
+             key (fifths), len_expected, len (actual content length), pickup (metcon false),
+             rep_start, rep_end, ending (volta number or 0), left, right (MEI barline types), x0, x1}]
+notes      [{id, measure, staff (head staff), stem_staff, layer_staff, layer, pname, oct (written), oct_ges,
+             accid (shown), accid_ges, accid_caut, midi (sounding, = Verovio's MIDI), onset, dur, dots,
+             wdur (written MEI dur), grace (null|acc|unacc), slash, chord (id or null), beam, tie_start, tie_stop,
+             tuplet (id), tuplet_ratio [num, numbase], tuplet_scale, ottava (+-1/+-2 octaves),
+             head (bbox or null when cut away), head_cls, visible, stem_dir up|down|null,
+             pos (staff position of the head in the image, half spaces above the bottom line),
+             pos_written (from clef + written pitch), band_shift (px the cut moved the head relative to its staff)}]
+rests      [{id, kind rest|space|mRest|multiRest, measure, staff, layer, onset, dur, dots, wdur, bars?, bbox, ...}]
+clefs      [{staff, bbox, name, change, measure}]    clefs_sem [{staff, measure, onset, shape, line, dis, dis_place}]
+keysigs    [{staff, x0, x1, n, type, fifths, measure}]
+timesigs   [{staff, x0, x1, glyphs, meter, measure}]
+ottavas    [{id, staff, dis, place, x0, x1, startid, endid}]
+endings    [{x0, x1, owner}]
+checks     {verovio_mismatch [...], unknown_svg {...}, problems [...]}
+bench only: degradation {kind, seed}
+```
+
+`pos` vs `pos_written`: the cut pastes every staff band at the
+layout's fixed position, split at the midpoint between staves. A head that
+lies past that midpoint (low notes of the upper staff, high notes of the
+lower one) moves with the other staff's band whenever the system's own staff
+gap differs from the layout gap; `band_shift` records that move, and
+`pos == pos_written - band_shift / 10` holds for every note (checked).
+
+## Coverage and known gaps
+
+Measured over the first 800 training systems (fraction of systems that
+contain the class): noteheads black 100 %, half 39 %, whole 12 %, grace 19 %;
+rests 8th 50 %, quarter 31 %, whole 23 %, 16th 39 %, 32nd 1 %; sharps/flats
+54 %, naturals 38 %, double accidentals 4-5 %; clef G 96 %, F 79 %, G8vb 2 %;
+time-signature digits 4-10 %, common/cut 1-2 %; augmentation dots 67 %,
+staccato 29 %; flags 8th 50-63 %, 16th 6-9 %; grace slash 13 %; tuplets 3: 12 %,
+6: 5 %, 5/7/2/4 under 1 %; ottava 8va 4 %, 8vb 1 %, 15ma/15mb 0.1 %; fermata
+19 %, accents/tenuto 20 %, marcato 9 %, trill/arpeggio 2 %; repeats 6 %,
+voltas 3 %; tremolo 1 %; measure numbers 62 %, dynamics 23 %, pedal 20 %,
+fingering 12 %, chord symbols 55 %, lyrics 6 %, tempo 4 %, hairpins 17 %;
+1/2/3 staves 20/74/6 %.
+
+Gaps (classes exist in the taxonomy but are never or almost never drawn):
+
+- never generated: breve and x noteheads, small half/whole (grace) heads,
+  percussion clef, segno / coda, `ts_0`, tuplet 9 / other; 32nd and 64th
+  notes only occur beamed (no 32nd/64th flags), 64th rests not seen;
+  C clefs (alto/tenor) and G8va/F8vb clefs are rare (about 1 % of scores,
+  absent from the first 800 systems); multi-bar rests rare (0.2 %).
+- no nested tuplets; no cue-size (non-grace) notes; no glissandi.
+- slurs and ties carry end points + bbox, not the full curve (the mask has
+  the full curve).
+- engraving comes from Verovio only (5 SMuFL fonts, text fonts installed on
+  this machine): MuseScore's Leland/Bravura look is covered, Finale
+  (Maestro), Sibelius (Opus/Helsinki) and Dorico house styles are not
+  reproduced exactly.
+- corpus: the `.abc` "books" (O'Neill's, Aird's) parse as multi-tune opuses
+  and are skipped (Ryan's Mammoth single tunes are used); Roman-numeral
+  analysis files (`.rntxt`) are excluded; corpus systems whose voices do not
+  sum to the bar are dropped.
