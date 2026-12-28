@@ -250,7 +250,7 @@ def placeholder(state, n_staves, reason, bars=1):
 
 # ----------------------------------------------------------------------------- many chunks
 def read_images(images, out_dir, log=print, check=None, progress=None, state=None, model=None,
-                failures=None, placeholders=False, expect=None):
+                failures=None, placeholders=False, expect=None, readers=None):
     """Read chunk images into MusicXML. Returns {image: [xml path]} ([] for a
     chunk that could not be read). check() is called between chunks (it may
     raise to cancel); progress(fraction, detail) after each chunk.
@@ -262,9 +262,16 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
     page step saw in it ({"n_staves", "rows"}, a prior for its staff search
     and the placeholder's staff count). The state
     the next chunk starts from keeps the key, meter and clefs but nothing
-    running on from the lost chunk (after_failure)."""
+    running on from the lost chunk (after_failure). readers: per image, None
+    or an object whose read(state, model, log) reads the chunk another way
+    (vector_pdf.SystemCrop: a PDF's vectors) and whose needs_model says if
+    it uses the network."""
     os.makedirs(out_dir, exist_ok=True)
-    m = model if model is not None else load_model(log=log)
+    readers = readers or [None] * len(images)
+    if model is not None or any(r is None or r.needs_model for r in readers):
+        m = model if model is not None else load_model(log=log)
+    else:
+        m = None
     st = state if state is not None else {}
     out = {}
     n = len(images)
@@ -278,8 +285,11 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
             gray = _dets.read_gray(path)
             if gray is None:
                 raise ValueError("cannot read the image")
-            res, new_st, tm = read_array(gray, m, state=_state_copy(st), log=log,
-                                         expect=expect[k] if expect else None)
+            if readers[k] is not None:
+                res, new_st, tm = readers[k].read(state=_state_copy(st), model=m, log=log)
+            else:
+                res, new_st, tm = read_array(gray, m, state=_state_copy(st), log=log,
+                                             expect=expect[k] if expect else None)
             t = time.perf_counter()
             xml = write_outputs(res, out_dir, stem, tm, source=os.path.basename(path))
             tm["write"] = time.perf_counter() - t

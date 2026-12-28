@@ -143,7 +143,9 @@ class Direction:
     or after it, in that event's voice) or, with no anchor, at the bar's
     start. kind: wedge (attrs type crescendo|diminuendo|stop, number) |
     pedal (type start|stop) | octave-shift (type up|down|stop, size,
-    number) | segno | coda | words (text)."""
+    number) | segno | coda | words (text) | dynamics (text: p, mf, sfz ...)
+    | harmony (a chord symbol; attrs root, alter, kind, text, bass,
+    bass_alter)."""
     kind: str
     attrs: dict = field(default_factory=dict)
     staff: int = 1

@@ -126,3 +126,37 @@ def test_a_system_whose_joint_faded_is_still_one_system():
     got, pg = _systems(img)
     assert [len(s) for s in got] == [2, 2, 2]
     assert not pg.links[2][0]           # (no joint was seen there)
+
+
+def _hairpin_system(scale=0.75):
+    """One piano system read alone, as a benchmark's system image: white
+    margins around it, a decrescendo hairpin in the gap between the staves
+    (its two strokes and their edges once passed for a small staff, which
+    left the piano staves three systems of one)."""
+    img, tops = _page([["p", "p"]], h=700)
+    ymid = tops[0] + 7 * S
+    for d in (-0.8, 0.8):
+        cv2.line(img, (700, int(ymid + d * S)), (1100, int(ymid)), 0, 2)
+    H, W = img.shape
+    pad = np.full((int(H * 2.2), int(W * 1.1)), 255, np.uint8)
+    pad[int(0.6 * H):int(0.6 * H) + H, int(0.05 * W):int(0.05 * W) + W] = img
+    return cv2.resize(pad, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+
+def test_a_hairpin_between_piano_staves_keeps_them_one_system(monkeypatch):
+    img = _hairpin_system()
+    for hint in (2, None):
+        assert [len(s) for s in _systems(img, hint)[1].systems] == [2]
+    # the same with the first staff reading alone (no strip tracking)
+    monkeypatch.setattr(pages, "track_staves", lambda g, d, s, w: (s, w))
+    for hint in (2, None):
+        assert [len(s) for s in _systems(img, hint)[1].systems] == [2]
+
+
+def test_a_reading_with_a_false_staff_between_piano_staves_loses():
+    a = {"top": 100, "bot": 180, "S": 20.0}
+    f = {"top": 220, "bot": 244, "S": 6.0}
+    b = {"top": 300, "bot": 380, "S": 20.0}
+    for hint in (2, None):
+        assert pages._reading_key([a, b], [[a, b]], hint) > pages._reading_key([a, f, b], [[a], [f], [b]], hint)
+    assert pages.true_size([a, f, b]) == [a, b]

@@ -18,10 +18,13 @@ MAX_PAGE_PX = 7000   # never render / scale a page beyond this (long side)
 # ================================================================ pages
 class PageSource:
     """One page of the input: `gray` at its native (image) or probe (PDF)
-    resolution; `render(dpi)` re-renders a PDF page (None for images)."""
+    resolution; `render(dpi)` re-renders a PDF page (None for images);
+    pdf_page: the pypdfium2 page (PDFs; open while the page is current), for
+    reading its vectors (vector_pdf)."""
 
-    def __init__(self, label, gray, render=None, dpi=None):
+    def __init__(self, label, gray, render=None, dpi=None, pdf_page=None):
         self.label, self.gray, self.render, self.dpi = label, gray, render, dpi
+        self.pdf_page = pdf_page
 
 
 class Page:
@@ -107,7 +110,7 @@ def iter_pages(paths, check=None):
                         a = a.reshape(a.shape[0], a.shape[1], -1)[..., 0]
                         return np.ascontiguousarray(a, np.uint8)
                     label = f"{name} p.{i + 1}" if n > 1 else name
-                    yield PageSource(label, render(PROBE_DPI), render, PROBE_DPI)
+                    yield PageSource(label, render(PROBE_DPI), render, PROBE_DPI, pdf_page=page)
                     page.close()
             finally:
                 doc.close()
@@ -176,14 +179,17 @@ def skew_angle(dark, max_deg=6.0):
 
 
 def rotate(gray, angle):
-    """Rotate by `angle` degrees (cv2 sign), canvas enlarged, new area white."""
+    """Rotate by `angle` degrees (cv2 sign), canvas enlarged, the new area the
+    page's paper tone (white on a white page: on grey paper a white border
+    would be taken for the paper, and the paper for ink, when binarizing)."""
     h, w = gray.shape
+    paper = int(round(np.percentile(gray[::4, ::4], 95))) if gray.size else 255
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
     c, s = abs(M[0, 0]), abs(M[0, 1])
     nw, nh = int(round(h * s + w * c)), int(round(h * c + w * s))
     M[0, 2] += nw / 2.0 - w / 2.0
     M[1, 2] += nh / 2.0 - h / 2.0
-    return cv2.warpAffine(gray, M, (nw, nh), flags=cv2.INTER_CUBIC, borderValue=255)
+    return cv2.warpAffine(gray, M, (nw, nh), flags=cv2.INTER_CUBIC, borderValue=paper)
 
 
 def _interline(staves):
@@ -220,21 +226,47 @@ def find_staves(g, n_staves=None):
     """staves_.find_staves on a page, made robust for photos: its line-spacing
     tolerance is tight, and noise or a beam touching a line can shift one line
     out of it at one scale but not another. Tries the page as is, at 0.8x and
-    lightly blurred; keeps the reading with the most staves in systems.
-    Returns (staves in g's coordinates, systems)."""
+    lightly blurred; keeps the reading with the most staves in systems of the
+    page's size (see _reading_key). Returns (staves in g's coordinates,
+    systems)."""
     best = None
     dg = staves_.binarize(g)
     for k, v in enumerate((g, _resize(g, 0.8), cv2.GaussianBlur(g, (3, 3), 0))):
         st = staves_.find_staves(dg if k == 0 else staves_.binarize(v))
         if v.shape != g.shape:
             st = [_scale_staff(s, g.shape[1] / v.shape[1], g.shape[0] / v.shape[0]) for s in st]
+        st = true_size(st)
         sy = staves_.link_systems(dg, st, n_staves)[0] if st else []
         if n_staves:      # a hint: the reading that fits it best
             sy = [s for s in sy if len(s) == n_staves] or sy
-        key = (sum(len(s) for s in sy), len(st), -k)
+        key = _reading_key(st, sy, n_staves) + (-k,)
         if best is None or key > best[0]:
             best = (key, st, sy)
     return best[1], best[2]
+
+
+def true_size(staves):
+    """The staves of a page's size: five evenly spaced rows under half the
+    page's staff spacing are a beam group or a hairpin (two or three strokes
+    with their edges), never a staff (a cue or ossia staff is about two
+    thirds of the size)."""
+    if len(staves) < 2:
+        return staves
+    s_med = float(np.median([s["S"] for s in staves]))
+    return [s for s in staves if s["S"] >= 0.5 * s_med]
+
+
+def _reading_key(staves, systems, n_staves=None):
+    """How good a reading of a page's staves is: first the staves in systems
+    of the page's size (the hint; with none, the most common size of the
+    systems whose staves are joined), so that a false staff between a piano
+    system's two staves, which leaves them three systems of one, loses to
+    the reading that sees one system of two; then the staves found."""
+    if n_staves:
+        return (sum(len(s) for s in systems if len(s) == n_staves), len(staves))
+    multi = [len(s) for s in systems if len(s) > 1]
+    n = max(set(multi), key=lambda z: (multi.count(z) * z, z)) if multi else None
+    return (sum(z for z in multi if z == n), len(staves))
 
 
 def prepare_page(src, n_staves=None):
@@ -254,12 +286,13 @@ def prepare_page(src, n_staves=None):
     warp = staves_.Dewarp(dark)        # page curl / wavy lines (photos of a book)
     if warp.maps is not None:
         st2, sy2 = find_staves(warp.apply(g), n_staves)
-        if sum(len(s) for s in sy2) >= sum(len(s) for s in systems):
+        if _reading_key(st2, sy2, n_staves) >= _reading_key(staves, systems, n_staves):
             staves = st2
         else:
             warp = None
     else:
         warp = None
+    staves, warp = track_staves(g, dark, staves, warp)
     S = _interline(staves)            # at detection resolution
     if src.render is not None:        # PDF: render again at the resolution that gives 20 px
         dpi = src.dpi * staves_.CANON_S / S if S else FALLBACK_DPI
@@ -284,6 +317,45 @@ def prepare_page(src, n_staves=None):
     page = Page(norm, systems, boxes, staves, interline, angle, scale)
     page.links = links
     return page
+
+
+# ---------------------------------------------------------------- staff tracks
+BOW_MAX = 0.3      # staff spaces a line may bow before the page is straightened by its tracks
+
+
+def track_staves(g, dark, staves, warp):
+    """The staves again, followed strip by strip across the page
+    (geometry.find_staves), for when the row-projection finder above misses
+    some (lines a little bent, tilted, faint, blurred or uneven: a book's
+    curl, an old plate, a phone photo) or takes the lines of five different
+    staves for one staff (its spacing is then far from the page's).
+    The tracks win when they find a staff the first reading missed, when a
+    staff of the first reading is such a false one, or when they find the
+    same staves but bent more than BOW_MAX spaces where nothing straightened
+    them yet; their lines are then made straight (geometry.StaffWarp) if they
+    bow. A staff only the first reading saw, at the page's spacing, keeps the
+    first reading (a faint staff the tracks lost). Otherwise the first reading
+    stands, unchanged. Returns (staves, warp) on g (the warp: None or .maps)."""
+    from . import geometry
+    tracks = geometry.find_staves(g, dark)
+    if not tracks:
+        return staves, warp
+    s_t = float(np.median([t["S"] for t in tracks]))
+
+    def seen(o):
+        return any(abs(o["top"] - t["top"]) < s_t and abs(o["S"] / t["S"] - 1) < 0.2 for t in tracks)
+    missed = [o for o in staves if not seen(o)]
+    if any(abs(o["S"] / s_t - 1) <= 0.2 for o in missed) and len(tracks) <= len(staves):
+        return staves, warp
+    bent = max(geometry.bow(t) for t in tracks)
+    new = len(tracks) > len(staves) - len(missed) or missed
+    if not (new or (warp is None and bent > BOW_MAX)):
+        return staves, warp
+    keys = ("ys", "top", "bot", "S", "lw", "x0", "x1")
+    flat = [{k: t[k] for k in keys} for t in tracks]   # where the warp puts their lines
+    if bent > BOW_MAX:
+        return flat, geometry.StaffWarp(tracks, g.shape)
+    return flat, None
 
 
 def system_boxes(systems, shape):

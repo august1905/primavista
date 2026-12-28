@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-pdf = ["pypdfium2>=4.20"]
+pdf = ["pypdfium2>=4.20", "fonttools>=4.40"]
 dev = ["pytest>=9.0.3", "music21>=9.1", "lxml"]
 train = ["verovio", "resvg_py", "lxml", "music21>=9.1"]
 
@@ -27,7 +27,7 @@ train = ["verovio", "resvg_py", "lxml", "music21>=9.1"]
 primavista = "primavista.cli:main"
 
 [tool.setuptools]
-packages = ["primavista"]
+packages = ["primavista", "primavista.glyphmaps"]
 
 [tool.setuptools.dynamic]
 version = { attr = "primavista.__version__" }

@@ -42,11 +42,64 @@ def join(paths, out, title=None):
     if root is None:
         raise ValueError("no systems to join")
     _pair_slurs(part)
+    _close_endings(part)
     if title:
         w = ET.Element("work")
         ET.SubElement(w, "work-title").text = title
         root.insert(0, w)
     return write_root(root, out)
+
+
+def _endings(m, kinds):
+    return [e for bl in m.findall("barline") for e in bl.findall("ending") if e.get("type") in kinds]
+
+
+def _close_endings(part):
+    """A volta bracket running to the end of its system is carried on in the
+    next system when that system's reading closes it there (before any
+    other volta starts); else it ends with its system ("discontinue"). An
+    ending left open makes the repeats unreadable (they can't be played
+    out)."""
+    ms = part.findall("measure")
+    sys_of, k = [], 0
+    for m in ms:
+        pr = m.find("print")
+        k += pr is not None and pr.get("new-system") == "yes"
+        sys_of.append(k)
+
+    def carried_on(i, num):
+        for m in ms[i:]:
+            if sys_of[ms.index(m)] != sys_of[i]:
+                return False
+            if _endings(m, ("start",)) and not _endings(m, ("stop", "discontinue")):
+                return False
+            if any(e.get("number") == num for e in _endings(m, ("stop", "discontinue"))):
+                return True
+        return False
+
+    def close(m, num):
+        bl = next((b for b in m.findall("barline") if b.get("location", "right") == "right"), None)
+        if bl is None:
+            bl = ET.SubElement(m, "barline", {"location": "right"})
+        e = ET.Element("ending", {"number": num, "type": "discontinue"})
+        rep = bl.find("repeat")
+        bl.insert(list(bl).index(rep) if rep is not None else len(bl), e)
+
+    open_, last = None, None
+    for i, m in enumerate(ms):
+        if open_ is not None and sys_of[i] != sys_of[i - 1] and not carried_on(i, open_):
+            close(last, open_)
+            open_ = None
+        starts = _endings(m, ("start",))
+        if starts:
+            if open_ is not None:
+                close(last, open_)
+            open_ = starts[0].get("number")
+        if open_ is not None and _endings(m, ("stop", "discontinue")):
+            open_ = None
+        last = m
+    if open_ is not None:
+        close(last, open_)
 
 
 def _pair_slurs(part):

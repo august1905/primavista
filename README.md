@@ -31,6 +31,15 @@ is only a hint. A line that can't be read is never dropped: it stays in the
 score as a bar marked "not read", with a warning. `--strict` makes that an error
 (exit status 3) and `--report FILE` writes what was found and read on each page.
 
+A PDF exported by a notation program (MuseScore, LilyPond, ...) is read from
+what it draws, not from its pixels: its music font names every symbol and its
+lines are exact, and its text gives the title, tempo, dynamics, chord symbols,
+volta numbers and the count of a multi-bar rest. Pages whose symbols can't be
+named that way (scans, unknown fonts) are read from pixels as before;
+`--pdf-mode raster` or `vector` forces one way. On 120 MuseScore PDFs (PDMX)
+against their MusicXML, notes right went from 0.93 to 0.99 (F1) and bars
+entirely right from 90% to 95%, at 2 seconds a piece instead of 15.
+
 From Python:
 
     from primavista.cli import read_files

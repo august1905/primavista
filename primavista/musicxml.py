@@ -174,13 +174,48 @@ def _anchor_key(e):
     return id(g) if g is not None else id(e)
 
 
+# dynamics and chord symbols from a PDF's text (vectext): a stand-in until
+# the text module writes every text item (vectext.text_items hands them over)
+_DYNAMIC_MARKS = {"p", "pp", "ppp", "pppp", "ppppp", "pppppp", "f", "ff", "fff", "ffff", "fffff", "ffffff", "mp",
+                  "mf", "sf", "sfp", "sfpp", "fp", "rf", "rfz", "sfz", "sffz", "fz", "n", "pf", "sfzp"}
+
+
+def _write_harmony(m_el, d):
+    """A chord symbol (Direction kind harmony, attrs from
+    vectext.parse_chord) as <harmony>."""
+    a = d.attrs or {}
+    he = _el(m_el, "harmony", **({"placement": d.placement} if d.placement else {}))
+    r = _el(he, "root")
+    _el(r, "root-step", a["root"])
+    if a.get("alter"):
+        _el(r, "root-alter", a["alter"])
+    k = _el(he, "kind", a.get("kind") or "major")
+    if a.get("text") is not None:
+        k.set("text", a["text"])
+    if a.get("bass"):
+        b = _el(he, "bass")
+        _el(b, "bass-step", a["bass"])
+        if a.get("bass_alter"):
+            _el(b, "bass-alter", a["bass_alter"])
+    _el(he, "staff", d.staff or 1)
+    return he
+
+
 def _write_direction(m_el, d, voice=None):
-    """A model.Direction as <direction>."""
+    """A model.Direction as <direction> (<harmony> for a chord symbol)."""
+    if d.kind == "harmony":
+        return _write_harmony(m_el, d)
     de = _el(m_el, "direction", **({"placement": d.placement} if d.placement else {}))
     dt = _el(de, "direction-type")
     attrs = {k: v for k, v in (d.attrs or {}).items() if v is not None}
     if d.kind == "words":
         _el(dt, "words", d.text or "", **attrs)
+    elif d.kind == "dynamics":
+        dy = _el(dt, "dynamics", **attrs)
+        if d.text in _DYNAMIC_MARKS:
+            _el(dy, d.text)
+        else:
+            _el(dy, "other-dynamics", d.text or "")
     else:
         _el(dt, d.kind, **attrs)
     if voice is not None:
