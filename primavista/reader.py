@@ -34,6 +34,7 @@ from . import assemble as _assemble
 from . import detections as _dets
 from . import musicxml as _mx
 from . import staff as _staff
+from .model import Event, Measure, SystemResult
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = os.path.join(HERE, "models", "reader.safetensors")
@@ -76,18 +77,61 @@ def read_detections(dets, state=None, system=None):
     return _assemble.assemble(dets, state=state, system=system)
 
 
-def read_array(gray, model, state=None, log=None):
-    """One chunk image (uint8 gray) -> (SystemResult, new state, timing)."""
+def _from_page(gray, system, expect, log=None):
+    """The staves the page step found in this chunk (expect: {"n_staves",
+    "rows": [(top, interline, x0, x1)] in chunk pixels}) as a prior: a staff
+    the page saw that the chunk's own search missed is put back where the
+    page saw it. A chunk finding more staves than the page keeps them (the
+    page may have missed a faint one); the difference is logged."""
+    rows = (expect or {}).get("rows") or []
+    if not rows:
+        return system
+    H, W = gray.shape[:2]
+    il = system.interline if system.staves else float(np.median([r[1] for r in rows]))
+    have = list(system.staves)
+    added = []
+    for top, S, x0, x1 in rows:
+        if any(abs(st.top - top) < 2 * S for st in have):
+            continue
+        added.append(_staff._synthetic(top, S, max(0, int(x0)), min(W - 1, int(x1)), W))
+    if added:
+        if log:
+            log(f"staves from the page: {len(have)} found here, {len(added)} put back where the page saw them")
+        staves = sorted(have + added, key=lambda st: st.top)
+        for k, st in enumerate(staves):
+            st.index = k
+        return _staff.System(staves, W, H, il)
+    if len(have) != len(rows) and log:
+        log(f"staves: {len(have)} found here, the page saw {len(rows)}")
+    return system
+
+
+def read_array(gray, model, state=None, log=None, expect=None):
+    """One chunk image (uint8 gray) -> (SystemResult, new state, timing).
+    expect: what the page step saw in this chunk ({"n_staves", "rows"}, see
+    _from_page)."""
     from . import net
     tm = {}
     t = time.perf_counter()
     system = _staff.find_staves(gray)
     tm["staff"] = time.perf_counter() - t
+    t = time.perf_counter()
+    il = system.interline if system.staves else _staff.CANON_S
+    out = net.infer(model, gray, interline=il)
+    tm["net"] = time.perf_counter() - t
+    # staff lines too faint or broken to measure: the network's clefs and
+    # its staff-line mask find them (staff.rescue)
+    found = _staff.rescue(gray, system, out["objects"], out["masks"].get("staff_line"))
+    if found is not system:
+        if log:
+            log(f"staves rescued: {len(system.staves)} -> {len(found.staves)}")
+        if found.staves and abs(found.interline - il) > 0.05 * il:
+            out = net.infer(model, gray, interline=found.interline)
+        system = found
+    if expect:
+        system = _from_page(gray, system, expect, log)
     if not system.staves:
         raise ValueError("no staff found")
-    t = time.perf_counter()
-    out = net.infer(model, gray, interline=system.interline)
-    tm["net"] = time.perf_counter() - t
     t = time.perf_counter()
     dets = _dets.from_net(out, gray)
     dets.interline = system.interline
@@ -164,11 +208,61 @@ def _state_copy(st):
     return json.loads(json.dumps(st or {}, default=list))
 
 
+# what a system carries into the next one that a system read wrong or not at
+# all cannot hand on: a tie, slur, octave line or volta bracket running on
+# from it (the next system's own marks start afresh)
+_SPANNERS = ("ties", "slurs", "ottava", "ending")
+
+
+def after_failure(state):
+    """The reader state for the system after one that could not be read:
+    the key, meter and clefs in force before it are kept (the best guess:
+    a system reprints its clefs and key anyway), anything running on from
+    it is dropped."""
+    st = dict(state or {})
+    for k in _SPANNERS:
+        st.pop(k, None)
+    return st
+
+
+def placeholder(state, n_staves, reason, bars=1):
+    """A system standing for one that could not be read: `bars` bars of
+    rest on every staff, in the key, meter and clefs in force, the first
+    marked with `reason` (written as words above it)."""
+    st = state or {}
+    tm = tuple(st["time"]) if st.get("time") else (4, 4)
+    length = F(tm[0] * 4, tm[1])
+    clefs = [tuple(c) if c else None for c in (st.get("clefs") or [])]
+    clefs = (clefs + [None] * n_staves)[:n_staves]
+    clefs = [c or (("G", 2, 0) if s == 0 else ("F", 4, 0)) for s, c in enumerate(clefs)]
+    res = SystemResult(n_staves=n_staves, clefs=clefs, key=st.get("fifths"),
+                       time=tm if st.get("time") else None, time_symbol=st.get("time_symbol"),
+                       log=[f"not read: {reason}"])
+    for b in range(max(1, bars)):
+        m = Measure(x0=100.0 * b, x1=100.0 * (b + 1), length=length, nominal=length, cur_time=tm, conf=0.0,
+                    status="not read", placeholder=reason if b == 0 else None)
+        for s in range(1, n_staves + 1):
+            m.events.append(Event(kind="rest", staff=s, measure_rest=True, voice=1 + 4 * (s - 1),
+                                  onset=F(0), dur=length, x=50.0 + 100.0 * b))
+        res.measures.append(m)
+    return res
+
+
 # ----------------------------------------------------------------------------- many chunks
-def read_images(images, out_dir, log=print, check=None, progress=None, state=None, model=None):
+def read_images(images, out_dir, log=print, check=None, progress=None, state=None, model=None,
+                failures=None, placeholders=False, expect=None):
     """Read chunk images into MusicXML. Returns {image: [xml path]} ([] for a
     chunk that could not be read). check() is called between chunks (it may
-    raise to cancel); progress(fraction, detail) after each chunk."""
+    raise to cancel); progress(fraction, detail) after each chunk.
+
+    A chunk that cannot be read is never lost silently: it is logged, listed
+    in `failures` (a list, if given: {"image", "index", "error"}) and, with
+    placeholders=True, written as a placeholder system (one bar of rest per
+    staff saying it was not read) in its place. expect: per image, what the
+    page step saw in it ({"n_staves", "rows"}, a prior for its staff search
+    and the placeholder's staff count). The state
+    the next chunk starts from keeps the key, meter and clefs but nothing
+    running on from the lost chunk (after_failure)."""
     os.makedirs(out_dir, exist_ok=True)
     m = model if model is not None else load_model(log=log)
     st = state if state is not None else {}
@@ -184,7 +278,8 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
             gray = _dets.read_gray(path)
             if gray is None:
                 raise ValueError("cannot read the image")
-            res, new_st, tm = read_array(gray, m, state=_state_copy(st))
+            res, new_st, tm = read_array(gray, m, state=_state_copy(st), log=log,
+                                         expect=expect[k] if expect else None)
             t = time.perf_counter()
             xml = write_outputs(res, out_dir, stem, tm, source=os.path.basename(path))
             tm["write"] = time.perf_counter() - t
@@ -199,8 +294,23 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
         except Exception as e:     # one bad chunk never stops the others
             if type(e).__name__ in ("Cancelled", "KeyboardInterrupt"):
                 raise
-            log(f"reader: {stem} failed: {type(e).__name__}: {e}")
+            why = f"{type(e).__name__}: {e}"
+            log(f"reader: {stem} failed: {why}")
+            if failures is not None:
+                failures.append({"image": os.path.basename(path), "index": k, "error": why})
             out[path] = []
+            if placeholders:
+                n_st = ((expect[k] if expect else None) or {}).get("n_staves") or len(st.get("clefs") or []) or 2
+                ph = placeholder(st, n_st, f"system {k + 1} not read ({why})")
+                xml = os.path.join(out_dir, stem + ".musicxml")
+                _mx.write(ph, xml)
+                with open(os.path.join(out_dir, stem + ".reader.json"), "w", encoding="utf-8") as f:
+                    json.dump(dict(report(ph, source=os.path.basename(path)), failed=why), f, indent=1,
+                              default=str)
+                out[path] = [xml]
+            fresh = after_failure(st)
+            st.clear()
+            st.update(fresh)
         if progress:
             try:
                 progress((k + 1) / max(1, n), stem)

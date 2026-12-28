@@ -179,6 +179,32 @@ def test_ottava_line_missed_by_the_mask_is_followed_in_the_image():
     assert sorted(n[2] for n in _notes(res, 1)) == [36, 84]
 
 
+def test_bare_ottava_mark_belongs_to_the_staff_it_sits_by():
+    """An 8vb under the upper staff, its mark a bare "8" the network takes for
+    8va and its line with no end hook: it lies 2-3 spaces under the upper
+    staff and far above the lower one, so it lowers the upper staff (an 8va
+    would sit right above the staff it raises). Regression: bench 0144."""
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "8vb( C3/4 D3/4 E3/4 F3/4 8vb)"), (2, "C3/1")]},
+        {"voices": [(1, "C5/1"), (2, "C3/1")]}]})
+    d0 = toy.engrave(spec)
+    line = d0.masks["ottava_line"]
+    r = int(np.argmax((line > 0.5).sum(1)))     # the dashes' row: no end hook
+    flat = np.zeros_like(line)
+    flat[r - 1:r + 2] = line[r - 1:r + 2]
+    d = _engrave_with(spec, ottava_line=flat)
+    img = d.image.copy()
+    xs = np.nonzero(flat.max(0) > 0.5)[0]
+    img[r - 30:r - 2, xs.max() - 3:xs.max() + 3] = 255     # the hook's ink too
+    d.image = img
+    for g in d.glyphs:
+        if g.cls == "ottava_8vb":
+            g.cls, g.score = "ottava_8va", 0.45
+    res, _, _ = assemble.assemble(d)
+    assert sorted(n[2] for n in _notes(res, 0) if n[3] == 1) == [48, 50, 52, 53]
+    assert sorted(n[2] for n in _notes(res, 0) if n[3] == 2) == [48]
+
+
 def test_alto_clef_and_clef_changes():
     spec = _spec({"fifths": 0, "time": (4, 4), "staves": 1, "clefs": [("C", 3, 0)],
                   "measures": [{"voices": [(1, "C4/4 D4/4 E4/4 F4/4")]}]})
@@ -844,3 +870,58 @@ def test_two_ties_meeting_over_a_head_with_a_gap_tie_through_it(tmp_path):
     musicxml.write(res, xml)
     top0 = events.read_chunk([xml], 2)["measures"][0]["staves"][0]["events"]
     assert [e for e in top0 if 76 in e[2]] == [(0.5, 3.5, [76], False)]
+
+
+def test_beams_cut_off_just_below_a_staff_are_still_counted_for():
+    """A tight page: the band edge runs right under the bass staff's bottom
+    line, through the down-stems of its 16ths, and every beam is beyond it.
+    The staff line's ink hides the slice from the ink profile (its last row
+    is one unbroken line); the stems all ending on that row with no beam
+    there mark it as an edge (stem cliffs), so their beams may be beyond it
+    and the bar decides their length. Regression: bench 0197, 0015, 0033
+    (every such 16th read as a quarter)."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, "C5/2"), (2, "D3/16 E3/16 D3/16 C3/16 D3/16 E3/16 D3/16 C3/16")]}]})
+    d = toy.engrave(spec)
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    assert a.cut_rows == []
+    lines = d.masks["staff_line"]
+    cut = int(np.nonzero(lines[:, lines.shape[1] // 2] > 0.5)[0].max()) + 1
+    masks = {k: v.copy() for k, v in d.masks.items()}
+    for v in masks.values():
+        v[cut:] = 0
+    d = _engrave_with(spec, **masks)
+    d.image = d.image.copy()
+    d.image[cut:] = 255
+    d.glyphs = [g for g in d.glyphs if g.cy < cut]
+    res, _, a = assemble.assemble(d)
+    assert any(abs(c - cut) <= 3 for c in a.cut_rows), a.cut_rows
+    bass = [n for n in _notes(res, 0) if n[3] == 2]
+    assert [n[1] for n in bass] == [F(1, 4)] * 8, bass
+
+
+def test_head_on_the_cut_edge_has_lost_its_stem_beyond_it():
+    """The band edge runs right under the bass staff: a down-stem group's
+    lowest note sits on the bottom line, its head sliced and its whole stem
+    and beams beyond the edge. A stemless black head on a cut is no quarter:
+    its beams may be beyond it like its neighbours'. Regression: bench 0251
+    (a low G read as a quarter in a run of 16ths)."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, "C5/2"), (2, "G2/16 D3/16 G3/16 B3/16 D4/16 B3/16 G3/16 D3/16")]}]})
+    d = toy.engrave(spec)
+    lines = d.masks["staff_line"]
+    cut = int(np.nonzero(lines[:, lines.shape[1] // 2] > 0.5)[0].max()) + 1
+    masks = {k: v.copy() for k, v in d.masks.items()}
+    for v in masks.values():
+        v[cut:] = 0
+    d = _engrave_with(spec, **masks)
+    d.image = d.image.copy()
+    d.image[cut:] = 255
+    d.glyphs = [g for g in d.glyphs if g.cy < cut]
+    res, _, a = assemble.assemble(d)
+    low = [h for h in a.heads if h.staff == 1 and not any(s for s in a.stems if h in s.heads)]
+    assert low, "the low G keeps no stem"
+    bass = [n for n in _notes(res, 0) if n[3] == 2]
+    assert [n[2] for n in bass][0] == 43
+    assert [n[1] for n in bass] == [F(1, 4)] * 8, bass

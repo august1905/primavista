@@ -41,8 +41,38 @@ def join(paths, out, title=None):
             root, part = r, p
     if root is None:
         raise ValueError("no systems to join")
+    _pair_slurs(part)
     if title:
         w = ET.Element("work")
         ET.SubElement(w, "work-title").text = title
         root.insert(0, w)
     return write_root(root, out)
+
+
+def _pair_slurs(part):
+    """A slur running into the next system is closed there when that
+    system's reading found its end (reader state "slurs"); one whose other
+    end was never found (a lost or misread system) is dropped rather than
+    left open to the end of the piece."""
+    open_, dangling = {}, []
+    for m in part.findall("measure"):
+        for n in m.iter("note"):
+            for nt in n.findall("notations"):
+                for sl in sorted(nt.findall("slur"), key=lambda e: e.get("type") != "stop"):
+                    k = sl.get("number", "1")
+                    if sl.get("type") == "start":
+                        if k in open_:
+                            dangling.append(open_[k])
+                        open_[k] = (nt, sl)
+                    elif sl.get("type") == "stop":
+                        if k in open_:
+                            del open_[k]
+                        else:
+                            dangling.append((nt, sl))
+    for nt, sl in dangling + list(open_.values()):
+        nt.remove(sl)
+    for m in part.findall("measure"):
+        for n in m.iter("note"):
+            for nt in n.findall("notations"):
+                if not len(nt):
+                    n.remove(nt)

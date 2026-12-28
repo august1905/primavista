@@ -112,10 +112,46 @@ class Event:
     beam_tags: list = field(default_factory=list)   # [(number, begin|continue|end|forward hook|backward hook)]
     principal: object = None     # grace: the event it leads into
     graces: list = field(default_factory=list)      # graces leading into this event
+    # marks.py: what is printed on the event besides its notes
+    marks: list = field(default_factory=list)       # [Mark] articulations, fermata, ornaments, ...
+    slurs: list = field(default_factory=list)       # [(type "start"|"stop", number, placement)]
 
     @property
     def is_rest(self):
         return self.kind == "rest"
+
+
+@dataclass
+class Mark:
+    """A notation printed on an event (written in its first note's
+    <notations>, an arpeggio on every note of the chord). kind:
+    articulation (name: staccato, accent, tenuto, strong-accent,
+    other-articulation, breath-mark, caesura) | fermata (name: upright,
+    inverted) | ornament (name: trill-mark, other-ornament) | tremolo
+    (name: single, start, stop; value: strokes) | arpeggiate."""
+    kind: str
+    name: str = ""
+    placement: str | None = None   # above | below
+    value: int | None = None
+    number: int | None = None      # arpeggiate across staves
+    score: float = 1.0
+
+
+@dataclass
+class Direction:
+    """A <direction> of a measure, written where its anchor event is (before
+    or after it, in that event's voice) or, with no anchor, at the bar's
+    start. kind: wedge (attrs type crescendo|diminuendo|stop, number) |
+    pedal (type start|stop) | octave-shift (type up|down|stop, size,
+    number) | segno | coda | words (text)."""
+    kind: str
+    attrs: dict = field(default_factory=dict)
+    staff: int = 1
+    anchor: object = None          # Event
+    where: str = "before"          # before | after
+    placement: str | None = None
+    text: str | None = None
+    x: float = 0.0
 
 
 @dataclass
@@ -162,6 +198,11 @@ class Measure:
     solver_input: tuple | None = None
     status: str = ""
     divisions_needed: int = 1
+    # marks.py
+    directions: list = field(default_factory=list)  # [Direction]
+    multi_rest: int | None = None  # first bar of a multi-bar rest of this many bars
+    right_fermata: str | None = None  # a fermata over the right barline (upright | inverted)
+    placeholder: str | None = None  # a bar standing for music that could not be read (why)
 
 
 @dataclass

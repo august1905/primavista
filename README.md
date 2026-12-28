@@ -19,11 +19,17 @@ every bar adds up to the time signature.
 
     primavista examples/page.png -o page.musicxml
     primavista page1.png page2.png -o piece.musicxml
-    primavista tune.png --staves 1 -o tune.musicxml
+    primavista song.pdf --staves 3 --strict --report run.json
 
 It runs on the CPU, at roughly half a second per line of music. `--keep DIR`
 also saves each line's image and a `.reader.json` with how sure it is of every
 bar and note, and other possible readings of the bars it doubts.
+
+The staves of a line are found from the brace, bracket and barlines that join
+them, so a page may mix lines of 3 staves (voice and piano) and 2; `--staves N`
+is only a hint. A line that can't be read is never dropped: it stays in the
+score as a bar marked "not read", with a warning. `--strict` makes that an error
+(exit status 3) and `--report FILE` writes what was found and read on each page.
 
 From Python:
 
@@ -50,6 +56,14 @@ with Audiveris to 116.
 
 Audiveris reads much more than this does: other instruments, lyrics, text, and
 it has an editor. If your scans are clean, try it too.
+
+## What it writes
+
+| | |
+|---|---|
+| Written | notes, chords, rests, voices, accidentals, clefs and clef changes, key and time signatures, ties, tuplets, grace notes, beams, barlines, repeats, voltas, octave lines (8va, 8vb, 15ma, 15mb), slurs, staccato, accent, tenuto, marcato, fermatas, trills and other ornaments, arpeggios, tremolos, breath marks and caesuras, hairpins, pedal marks, segno and coda |
+| Found, not written yet | dynamics, tempo and other words, chord names, lyrics, fingerings, bar numbers (they need a text reader); the bar count of a multi-bar rest (written as one bar) and the number printed on a volta (voltas are numbered in order) |
+| Used, not written | braces and brackets (to group staves into lines) |
 
 ## What it doesn't do
 

@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 pdf = ["pypdfium2>=4.20"]
-dev = ["pytest>=9.0.3", "music21>=9.1"]
+dev = ["pytest>=9.0.3", "music21>=9.1", "lxml"]
 train = ["verovio", "resvg_py", "lxml", "music21>=9.1"]
 
 [project.scripts]

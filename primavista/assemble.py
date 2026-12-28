@@ -229,6 +229,7 @@ class Assembler:
         self._heads()
         self._clefs_keys_times()
         self._attach_heads_to_stems()
+        self.cut_rows = sorted(set(self.cut_rows) | set(self._stem_cliffs()))
         self._beams()
         self._flags()
         self._dots()
@@ -1136,6 +1137,51 @@ class Assembler:
             out.append(a)
         return out
 
+    def _stem_cliffs(self):
+        """Band edges the ink profile can't see: an edge a pixel or two past a
+        staff line, whose own ink runs right up to it. The stems it slices
+        end on one row at the chunk's last (first) ink, three or more of them,
+        with no beam where they end: nothing is drawn past it. Regression:
+        bench 0197, 0015, 0033 (a tight page: the bass staff's down-stems and
+        their beams cut 1.5 px below its bottom line; every 16th read as a
+        quarter)."""
+        il = self.il
+        dark = self.img < 160
+        rows = np.nonzero(dark.mean(1) > 0.002)[0]
+        if len(rows) == 0:
+            return []
+        beam = self.bin("beam", 0.5)
+        out = []
+        for d, edge in (("down", int(rows[-1])), ("up", int(rows[0]))):
+            if any(abs(c - edge) <= 3 for c in self.cut_rows):
+                continue
+            ends = []
+            for s in self.stems:
+                if s.dir != d or not s.heads or s.small:
+                    continue
+                y = s.y1 if d == "down" else s.y0
+                if abs(y - edge) > 0.5 * il:
+                    continue
+                if beam is not None:
+                    ya, yb = (y - 1.2 * il, y + 1) if d == "down" else (y - 1, y + 1.2 * il)
+                    xa, xb = int(max(0, s.x - 0.3 * il)), int(min(self.W, s.x + 0.3 * il + 1))
+                    win = beam[int(max(0, ya)):int(min(self.H, yb)), xa:xb]
+                    if win.size and win.mean() > 0.15:
+                        continue               # it ends on a beam: a real end
+                ends.append(y)
+            if len(ends) >= 3 and max(ends) - min(ends) <= 4:
+                out.append(int(round(max(ends))) if d == "down" else int(round(min(ends))))
+        return out
+
+    def _head_at_cut(self, heads):
+        """A stemless black head touching a band cut or the image's top or
+        bottom: its stem (and any beams or flags) is beyond the edge.
+        Regression: bench 0251 (a low bass note sliced by the band edge,
+        no stem left, read as a quarter in a run of 16ths)."""
+        il = self.il
+        cuts = list(self.cut_rows or []) + [0, self.H]
+        return any(abs(h.y - c) <= 0.9 * il for h in heads for c in cuts)
+
     def _at_cut(self, s):
         """The stem's beams touch a band cut."""
         if not self.cut_rows or s.stack is None:
@@ -1790,6 +1836,20 @@ class Assembler:
             if hook and hook * shift < 0:
                 shift = -shift
             best, bd = placed(shift, g.cx, g.cy)
+            if best is not None and not hook:
+                # a bare "8" reads either way. An ottava line runs just past
+                # the notes it moves (8va above its staff's highest, 8vb below
+                # its lowest): when the other reading's staff has its notes
+                # clearly nearer the line, it is that staff's. Regression:
+                # bench 0144 (an "8" 2 spaces under the upper bass staff, read
+                # 8va, raised the lower staff an octave).
+                alt, _ = placed(-shift, g.cx, g.cy)
+                if alt is not None and alt != best and \
+                        self._ottava_gap(alt, -shift, g.cy, g.x0, x_end) < \
+                        0.5 * self._ottava_gap(best, shift, g.cy, g.x0, x_end):
+                    best, shift = alt, -shift
+                    self.log.append(f"ottava mark at x={g.cx:.0f} read as {'8va' if shift > 0 else '8vb'} "
+                                    f"from its place")
             if best is None:
                 alt, ad = placed(-shift, g.cx, g.cy)
                 if alt is not None and not hook:
@@ -1818,6 +1878,17 @@ class Assembler:
         for s, x0, x1, shift in self.ottava_spans:
             if x1 >= self._sys_right() - 1.0 * il:
                 self.ottava_out[s] = shift
+
+    def _ottava_gap(self, s, sign, y, xa, xb):
+        """How far an ottava line at row y lies past the notes of staff s it
+        would move (sign > 0: an 8va above them, < 0: an 8vb below): from the
+        highest (lowest) head under it, or the staff's edge."""
+        st = self.sys.staves[s]
+        xm = 0.5 * (xa + xb)
+        ys = [h.y for h in self.heads if h.staff == s and xa <= h.x <= xb]
+        if sign > 0:
+            return max(0.0, min(ys + [st.top_at(xm)]) - y)
+        return max(0.0, y - max(ys + [st.bottom_at(xm)]))
 
     def _ottava_dashes(self, g):
         """The dashed line running right from an ottava mark, read from the
@@ -2456,7 +2527,8 @@ class Assembler:
         e.head = head
         ev = {"beamed": e.beams > 0, "flags": e.flags, "flag_score": s.flag_score if s is not None else 0.0,
               "beam_cut": bool(s is not None and e.beams > 0 and self._at_cut(s)),
-              "stem_cut": bool(s is not None and self._stem_cut(s)),
+              "stem_cut": bool(self._stem_cut(s) if s is not None else
+                               head == "black" and self._head_at_cut(heads)),
               "head_score": float(np.mean([h.g.score for h in heads])),
               "dot_score": max([h.dot_score for h in heads] + [0.0])}
         if e.dots == 0:
@@ -3610,6 +3682,21 @@ def reading_result(res, k):
     return out, alt
 
 
+def _attach_marks(a, res):
+    """Articulations, slurs, hairpins, octave shifts ... (marks.py) on the
+    solved system. They never change what the notes are: if placing them
+    fails, the system is kept without them and the failure logged."""
+    from . import marks
+    if not (a.opts or {}).get("marks", True):
+        return
+    try:
+        marks.attach(a, res)
+    except Exception as e:  # noqa: BLE001
+        res.log.append(f"marks not written: {type(e).__name__}: {e}")
+        if (a.opts or {}).get("strict_marks"):
+            raise
+
+
 def assemble(dets, state=None, system=None, opts=None):
     """Read one system. Returns (SystemResult, state_out, info)."""
     if system is None:
@@ -3618,6 +3705,7 @@ def assemble(dets, state=None, system=None, opts=None):
     a = Assembler(dets, system, state, opts)
     a.stripes = stripes
     res = a.run()
+    _attach_marks(a, res)
     st = getattr(a, "state_out", dict(state or {}))
     st = dict(st)
     st["seen"] = True

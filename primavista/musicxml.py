@@ -112,6 +112,8 @@ def _write_event(m_el, e, D, x0, il, voice, chord_written=None):
             _el(tm, "normal-notes", e.tuplet[1])
         if n is not None and e.stem:
             _el(ne, "stem", e.stem)
+        if n is not None and getattr(getattr(n.gid, "g", None), "cls", "") == "notehead_x":
+            _el(ne, "notehead", "x")       # (read as a black head; its shape is kept)
         _el(ne, "staff", n.staff if n is not None else e.staff)
         if k == 0 or n is not None:
             for num, tag in e.beam_tags:
@@ -121,7 +123,9 @@ def _write_event(m_el, e, D, x0, il, voice, chord_written=None):
             nots.append(("tied", n))
         if e.tuplet and e.tuplet_pos and k == 0:
             nots.append(("tuplet", None))
-        if nots:
+        marks = [mk for mk in (getattr(e, "marks", None) or []) if k == 0 or mk.kind == "arpeggiate"]
+        slurs = (getattr(e, "slurs", None) or []) if k == 0 else []
+        if nots or marks or slurs:
             ns = _el(ne, "notations")
             for kind, nn in nots:
                 if kind == "tied":
@@ -131,6 +135,58 @@ def _write_event(m_el, e, D, x0, il, voice, chord_written=None):
                         _el(ns, "tied", type="start")
                 else:
                     _el(ns, "tuplet", type=e.tuplet_pos, bracket="no")
+            # stops before starts: a slur ending on the note another one starts from
+            for end, num, place in sorted(slurs, key=lambda s: s[0] != "stop"):
+                _el(ns, "slur", type=end, number=num, **({"placement": place} if place else {}))
+            _write_marks(ns, marks)
+
+
+def _write_marks(ns, marks):
+    """Marks (model.Mark) of a note into its <notations> element."""
+    orn = [mk for mk in marks if mk.kind in ("ornament", "tremolo")]
+    if orn:
+        o = _el(ns, "ornaments")
+        for mk in orn:
+            pl = {"placement": mk.placement} if mk.placement in ("above", "below") else {}
+            if mk.kind == "tremolo":
+                _el(o, "tremolo", max(1, min(8, mk.value or 3)), type=mk.name)
+            else:
+                _el(o, mk.name, **pl)
+    art = [mk for mk in marks if mk.kind == "articulation"]
+    if art:
+        a = _el(ns, "articulations")
+        for mk in art:
+            pl = {"placement": mk.placement} if mk.placement in ("above", "below") else {}
+            if mk.name == "strong-accent":
+                pl["type"] = "up"
+            _el(a, mk.name, **pl)
+    for mk in marks:
+        if mk.kind == "fermata":
+            _el(ns, "fermata", type=mk.name)
+        elif mk.kind == "arpeggiate":
+            _el(ns, "arpeggiate", **({"number": mk.number} if mk.number else {}))
+
+
+def _anchor_key(e):
+    """Events and their copies (an alternative reading, a tied note written
+    apart) share their gid list: directions anchored to one find the other."""
+    g = getattr(e, "gid", None)
+    return id(g) if g is not None else id(e)
+
+
+def _write_direction(m_el, d, voice=None):
+    """A model.Direction as <direction>."""
+    de = _el(m_el, "direction", **({"placement": d.placement} if d.placement else {}))
+    dt = _el(de, "direction-type")
+    attrs = {k: v for k, v in (d.attrs or {}).items() if v is not None}
+    if d.kind == "words":
+        _el(dt, "words", d.text or "", **attrs)
+    else:
+        _el(dt, d.kind, **attrs)
+    if voice is not None:
+        _el(de, "voice", voice)
+    _el(de, "staff", d.staff or 1)
+    return de
 
 
 def _move(m_el, tag, d, voice=None, staff=None):
@@ -202,6 +258,14 @@ def build(res, title=None, software="primavista"):
                     _clef(A(), s, c)
             else:
                 mid_clefs.append((s, x, c))
+        if getattr(m, "placeholder", None):
+            # music that could not be read: say so where it stands
+            de = _el(m_el, "direction", placement="above")
+            _el(_el(de, "direction-type"), "words", m.placeholder)
+            _el(de, "staff", 1)
+        if getattr(m, "multi_rest", None) and m.multi_rest > 1:
+            ms_ = _el(A(), "measure-style")
+            _el(ms_, "multiple-rest", m.multi_rest)
         if m.tempo:
             d = _el(m_el, "direction", placement="above")
             dt = _el(d, "direction-type")
@@ -223,6 +287,17 @@ def build(res, title=None, software="primavista"):
         voices = {}
         for e in _split_tied_chords(m.events, tie_split):
             voices.setdefault(e.voice, []).append(e)
+        # directions: before / after the event they are anchored to (in its
+        # voice); with no anchor written in this bar, at its start
+        written = {_anchor_key(e) for es in voices.values() for e in es}
+        written |= {_anchor_key(g) for es in voices.values() for e in es for g in e.graces}
+        before, after, done = {}, {}, set()
+        for d in getattr(m, "directions", None) or []:
+            k = _anchor_key(d.anchor) if d.anchor is not None else None
+            if k is None or k not in written:
+                _write_direction(m_el, d)
+            else:
+                (after if d.where == "after" else before).setdefault(k, []).append(d)
         pos = 0
         for vi, v in enumerate(sorted(voices)):
             evs = sorted(voices[v], key=lambda e: (F(e.onset or 0), e.x))
@@ -241,20 +316,31 @@ def build(res, title=None, software="primavista"):
                         a = _el(m_el, "attributes")
                         _clef(a, s, c)
                         mid_clefs.remove((s, x, c))
+                for d in before.get(_anchor_key(e), []):
+                    if id(d) not in done:
+                        done.add(id(d))
+                        _write_direction(m_el, d, v)
                 for g in e.graces:
                     _write_event(m_el, g, D, x0, il, v)
                 _write_event(m_el, e, D, x0, il, v)
                 pos += int(F(e.dur or 0) * D)
+                for d in after.get(_anchor_key(e), []):
+                    if id(d) not in done:
+                        done.add(id(d))
+                        _write_direction(m_el, d, v)
         if mid_clefs:   # a clef after the last note of its staff (courtesy, before the barline)
             for (s, x, c) in mid_clefs:
                 a = _el(m_el, "attributes")
                 _clef(a, s, c)
         # ---- right barline
-        if m.rep_end or (m.ending and m.ending[2] is not None) or m.right_bar not in (None, "regular"):
+        fermata = getattr(m, "right_fermata", None)
+        if m.rep_end or (m.ending and m.ending[2] is not None) or m.right_bar not in (None, "regular") or fermata:
             bl = _el(m_el, "barline", location="right")
             style = m.right_bar if m.right_bar not in (None, "regular") else ("light-heavy" if m.rep_end else None)
             if style:
                 _el(bl, "bar-style", style)
+            if fermata:
+                _el(bl, "fermata", type=fermata)
             if m.ending and m.ending[2] is not None:
                 _el(bl, "ending", number=m.ending[0], type=m.ending[2])
             if m.rep_end:
@@ -336,6 +422,7 @@ def _split_tied_chords(events, split):
             se.graces = []
             se.beam_tags = []
             se.tuplet_pos = None
+            se.marks, se.slurs = [], []
             se.voice = 1000 + 100 * (e.staff or 0) + extra
             out.append(se)
     return out

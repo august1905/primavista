@@ -217,7 +217,135 @@ def find_staves(dark):
     return out
 
 
+def staff_link(dark, a, b):
+    """Is staff b (right under staff a) in the same system? Engravers join
+    the staves of a system: the system's barline at their left end, a brace
+    or a bracket fills the gap between them there, and piano and choir
+    systems run their barlines from staff to staff. Returns (linked, why).
+    (A staff's measured ends can be off on a dense or broken print, so the
+    barlines are looked for across the whole width.)"""
+    S = (a["S"] + b["S"]) / 2
+    h, w = dark.shape
+    if not _close(a, b):
+        return False, "too far apart"        # (or staves between them were missed)
+    y0, y1 = int(np.ceil(a["bot"] + max(2, a["lw"] + 1))), int(np.floor(b["top"] - max(2, b["lw"] + 1)))
+    if y1 - y0 < 2:
+        return False, "no gap"
+    xl = min(a["x0"], b["x0"])
+    # rows of the gap inked at the staves' left end (barline, brace, bracket)
+    win = dark[y0:y1, max(0, int(xl - 3.5 * S)):min(w, int(xl + 1.0 * S))]
+    left = float(win.any(1).mean()) if win.size else 0.0
+    if left >= 0.9:
+        # a solid joint, not text: some column of it is ink most of the way
+        col = float(win.mean(0).max()) if win.size else 0.0
+        brace = _brace_rows(win)
+        if col >= 0.8 or brace >= 0.9:
+            return True, f"left joint ({left:.2f}, column {col:.2f}, curve {brace:.2f})"
+    # barlines from staff to staff: straight columns of ink through the gap
+    # and both staves (one is enough), or through the gap only (two)
+    xa, xb = max(0, int(xl - 4 * S)), min(w, int(max(a["x1"], b["x1"]) + S))
+    t, bt = int(a["top"]), int(np.ceil(b["bot"])) + 1
+    gap = dark[y0:y1, xa:xb].mean(0) >= 0.95
+    full = dark[t:bt, xa:xb].mean(0) >= 0.9
+    # a barline stops at the system's outer lines (at one end at least); a
+    # page border or a scanner's edge runs on past both
+    m = int(round(1.5 * S))
+    above = dark[max(0, t - 3 * m):max(0, t - m), xa:xb].mean(0) if t - m > 0 else np.zeros(xb - xa)
+    below = dark[min(h, bt + m):min(h, bt + 3 * m), xa:xb].mean(0) if bt + m < h else np.zeros(xb - xa)
+    full &= (above < 0.5) | (below < 0.5)
+    gap &= (above < 0.5) | (below < 0.5)
+    n_full = sum(1 for p, q in _runs(gap & full) if q - p <= 0.6 * S)
+    n_gap = sum(1 for p, q in _runs(gap) if q - p <= 0.6 * S)
+    if n_full >= 1 or n_gap >= 2:
+        return True, f"barlines staff to staff ({n_full} whole, {n_gap} through the gap)"
+    return False, f"left {left:.2f}"
+
+
+def _brace_rows(win):
+    """How much of a gap a curved stroke (a brace) fills: each row's ink
+    run joins the next row's (a curve drawn without breaks)."""
+    rows = [np.nonzero(r)[0] for r in win]
+    ok = 0
+    for r0, r1 in zip(rows, rows[1:]):
+        if len(r0) and len(r1) and r1.min() <= r0.max() + 2 and r0.min() <= r1.max() + 2:
+            ok += 1
+    return ok / max(1, len(rows) - 1)
+
+
+def link_systems(dark, staves, per_system=None):
+    """Group staves (top to bottom) into systems by what joins them (see
+    staff_link), not by counting. per_system (a hint, e.g. --staves): a
+    group of a multiple of it is split (staves joined across systems by
+    a long bracket), consecutive groups adding up to it are merged when
+    their staves are close (a joint the ink test missed). Staves never
+    join a system they don't fit and are never dropped: a staff on its own
+    is a one-staff system. Returns (systems, links) where links[k] says why
+    staff k and k+1 are (or aren't) one system."""
+    links = [staff_link(dark, a, b) for a, b in zip(staves, staves[1:])]
+    groups, cur = [], [staves[0]] if staves else []
+    for k, (ok, _) in enumerate(links):
+        if ok and _same_size(cur[-1], staves[k + 1]):
+            cur.append(staves[k + 1])
+        else:
+            groups.append(cur)
+            cur = [staves[k + 1]]
+    if cur:
+        groups.append(cur)
+    n = per_system
+    if not n:
+        # no hint: the page's own usual staff count (seen twice at least)
+        # only joins neighbours that add up to it
+        sizes = [len(g) for g in groups if len(g) > 1]
+        common = max(set(sizes), key=sizes.count) if sizes else None
+        n = common if common and sizes.count(common) >= 2 else None
+    if n:
+        out = []
+        for g in groups:
+            if per_system and len(g) > n and len(g) % n == 0:
+                out.extend(g[i:i + n] for i in range(0, len(g), n))
+            else:
+                out.append(g)
+        groups, merged, i = out, [], 0
+        while i < len(groups):
+            g = groups[i]
+            j, acc = i + 1, list(g)
+            while len(acc) < n and j < len(groups) and len(acc) + len(groups[j]) <= n \
+                    and _close(acc[-1], groups[j][0]):
+                # the next group may rather belong with the one after it
+                # (closer to it): then this one stays as it is
+                if j + 1 < len(groups) and len(groups[j]) + len(groups[j + 1]) == n \
+                        and _close(groups[j][-1], groups[j + 1][0]) \
+                        and _gap(groups[j][-1], groups[j + 1][0]) < _gap(acc[-1], groups[j][0]):
+                    break
+                acc += groups[j]
+                j += 1
+            if len(acc) == n:
+                merged.append(acc)
+                i = j
+            else:
+                merged.append(g)
+                i += 1
+        groups = merged
+    return groups, links
+
+
+def _same_size(a, b):
+    return max(a["S"], b["S"]) / min(a["S"], b["S"]) < 1.3
+
+
+def _gap(a, b):
+    return (b["top"] - a["bot"]) / ((a["S"] + b["S"]) / 2)
+
+
+def _close(a, b):
+    S = (a["S"] + b["S"]) / 2
+    return _same_size(a, b) and S < b["top"] - a["bot"] < 14 * S
+
+
 def group_systems(staves, per_system):
+    """Group by counting: `per_system` consecutive staves at a time whenever
+    their gaps look like one system's (kept for callers without the page
+    image; link_systems groups by what joins the staves)."""
     systems, i = [], 0
     while i + per_system <= len(staves):
         grp = staves[i:i + per_system]

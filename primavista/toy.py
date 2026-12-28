@@ -21,6 +21,15 @@ Tokens (whitespace separated) of one voice:
   g:C5/8  gs:C5/8   grace (gs: slashed), before its principal
   8va( ... 8va)   8vb( ... 8vb)   ottava (pitches are SOUNDING)
   clef:F4  clef:G2  clef change for the voice's staff (before the next event)
+  C5/4+staccato+fermata   marks printed on the event: staccato accent tenuto
+        marcato artic (other articulation) fermata trill orn (other ornament)
+        arp (arpeggio) trem (single tremolo, 3 strokes) breath caesura
+  sl( ... sl)        a slur from the next note to the last one before "sl)"
+                     (may run into a later bar of the same staff and layer)
+  cresc( ... cresc)  dim( ... dim)   a hairpin under the staff (may span bars)
+  ped  pedup         "Ped." under the next event / the release star before it
+M may also hold "segno": True, "coda": True (printed above the bar's start)
+and "multi": N (a multi-bar rest of N bars, its number above it).
 Pitches are sounding pitches; the engraver spells key-signature and in-bar
 accidentals like a score does.
 """
@@ -90,6 +99,12 @@ class TEv:
         self.graces = []            # [(pitches, typ, slash)]
         self.ottava = 0
         self.clef = None            # clef change before this event
+        self.marks = []             # names (see the module doc)
+        self.slur_start = 0
+        self.slur_stop = 0
+        self.wedge_start = None     # "cresc" | "dim"
+        self.wedge_stop = False
+        self.ped = None             # "start" | "stop"
         self.onset = None
         self.dur = None
         self.staff = 1
@@ -112,7 +127,24 @@ def parse_voice(text):
     graces = []
     ott = 0
     clef = None
+    pend = {"slur": 0, "wedge": None, "ped": None}
     for tok in text.split():
+        if tok == "sl(":
+            pend["slur"] += 1
+            continue
+        if tok == "sl)":
+            evs[-1].slur_stop += 1
+            continue
+        if tok in ("cresc(", "dim("):
+            pend["wedge"] = tok[:-1]
+            continue
+        if tok in ("cresc)", "dim)"):
+            evs[-1].wedge_stop = True
+            continue
+        if tok in ("ped", "pedup"):
+            pend["ped"] = "start" if tok == "ped" else "stop"
+            continue
+        tok, *marks = tok.split("+")
         m = re.match(r"^(\d+)(?::(\d+))?([nb]?)\($", tok)
         if m:
             a = int(m.group(1))
@@ -152,6 +184,10 @@ def parse_voice(text):
                 ps, typ, dots, tie = _parse_note(tok)
                 e = TEv("n", ps, typ, dots, tie)
         e.tuplet = tup
+        e.marks = marks
+        e.slur_start, pend["slur"] = pend["slur"], 0
+        e.wedge_start, pend["wedge"] = pend["wedge"], None
+        e.ped, pend["ped"] = pend["ped"], None
         e.graces, graces = graces, []
         e.ottava = ott
         e.clef, clef = clef, None
@@ -189,6 +225,8 @@ class Engraver:
         self.lines = {k: [] for k in MASK_NAMES}     # name -> [(kind, params)]
         self.tops = [TOP0 + k * (4 + GAP) * IL for k in range(self.n)]
         self.gid = 0
+        self.open_slurs = {}        # (staff, layer) -> [start events]
+        self.open_wedges = {}       # staff -> (kind, start event)
 
     # geometry
     def y_step(self, s, step):
@@ -472,6 +510,7 @@ class Engraver:
         # beams / flags / tuplets per voice
         for evs in voices:
             self._beam_voice(evs, time, n_layers)
+        self._marks(voices, M, x, x_end)
         # ties: to the next event of the voice; out of the bar if last
         for evs in voices:
             real = [e for e in evs if e.kind == "n"]
@@ -493,6 +532,120 @@ class Engraver:
         ends = [e.onset + e.dur for evs in voices for e in evs]
         mt = {"len": max(ends) if ends else L, "notes": notes_truth, "x0": x, "x1": x_end}
         return x_end, mt
+
+    # ------------------------------------------------------------------ marks
+    def _ext(self, e):
+        """(top, bottom) rows of an event's heads and stem."""
+        if e.kind == "r":
+            return getattr(e, "rest_box", (self.y_step(e.staff - 1, 6), self.y_step(e.staff - 1, 2)))
+        ys = [h["y"] for h in e.heads]
+        top, bot = min(ys) - 0.5 * IL, max(ys) + 0.5 * IL
+        end = getattr(e, "_end_y", None)
+        if e.stem and end is not None:
+            top, bot = min(top, end), max(bot, end)
+        return top, bot
+
+    def _marks(self, voices, M, bar_x0, bar_x1):
+        """Articulations, ornaments, slurs, hairpins, pedal, segno/coda of
+        one bar (glyph boxes where an engraver puts them; slurs and hairpins
+        in their line masks and in the image)."""
+        for evs in voices:
+            for e in evs:
+                if e.kind not in ("n", "r") or e.x is None:
+                    continue
+                s = e.staff - 1
+                top, bot = self._ext(e)
+                stop_ = self.tops[s]
+                if e.kind == "n":
+                    ys = [h["y"] for h in e.heads]
+                    # head side: opposite the stem (below the heads of an up stem)
+                    up_side = e.stem == "down" or (e.stem is None and np.mean(ys) > self.y_step(s, 4))
+                    hy = min(ys) if up_side else max(ys)
+                    sgn = -1 if up_side else 1
+                    hx = e.heads[0]["x"]
+                else:
+                    up_side, hy, sgn, hx = True, top, -1, e.x
+                k = 0
+                for name in e.marks:
+                    if name in ("staccato", "accent", "tenuto", "artic"):
+                        cls, w, h = {"staccato": ("dot_staccato", 0.4, 0.4), "accent": ("accent", 1.4, 0.9),
+                                     "tenuto": ("tenuto", 1.2, 0.3), "artic": ("artic_other", 1.0, 0.8)}[name]
+                        y = hy + sgn * (1.1 + 1.0 * k) * IL
+                        self.add(cls, hx, y, w * IL, h * IL)
+                        k += 1
+                    elif name == "marcato":
+                        y = min(top, stop_) - 1.4 * IL
+                        self.add("marcato", hx, y, 1.0 * IL, 1.2 * IL)
+                    elif name in ("fermata", "trill", "orn"):
+                        cls, w, h = {"fermata": ("fermata", 2.4, 1.3), "trill": ("trill", 1.5, 1.3),
+                                     "orn": ("ornament_other", 1.8, 0.9)}[name]
+                        y = min(top, stop_) - 1.6 * IL
+                        self.add(cls, hx, y, w * IL, h * IL)
+                    elif name == "breath":
+                        self.add("breath_caesura", e.x + 2.0 * IL, stop_ - 0.8 * IL, 0.7 * IL, 1.2 * IL)
+                    elif name == "caesura":
+                        self.add("breath_caesura", e.x + 2.0 * IL, stop_ - 0.1 * IL, 1.0 * IL, 2.0 * IL)
+                    elif name == "arp" and e.kind == "n":
+                        ys = [h["y"] for h in e.heads]
+                        acc = any(h["acc"] is not None for h in e.heads)
+                        ax = e.x - getattr(e, "hw", HW * IL) / 2 - (2.6 if acc else 1.0) * IL
+                        hgt = max(ys) - min(ys) + 1.6 * IL
+                        self.add("arpeggio", ax, (max(ys) + min(ys)) / 2, 0.7 * IL, hgt)
+                    elif name == "trem" and e.kind == "n" and e.stem:
+                        ys = [h["y"] for h in e.heads]
+                        end = e._end_y
+                        y = (max(ys) + end) / 2 if e.stem == "up" else (min(ys) + end) / 2
+                        self.add("tremolo", e.stem_x, y, 1.2 * IL, 1.8 * IL, strokes=3)
+                # slurs (per staff and layer: they may cross barlines)
+                key = (e.staff, getattr(e, "layer", 0))
+                if e.kind == "n":
+                    for _ in range(e.slur_start):
+                        self.open_slurs.setdefault(key, []).append(e)
+                    for _ in range(e.slur_stop):
+                        if self.open_slurs.get(key):
+                            self._slur(self.open_slurs[key].pop(), e)
+                # hairpins under the staff
+                if e.wedge_start:
+                    self.open_wedges[e.staff] = (e.wedge_start, e)
+                if e.wedge_stop and e.staff in self.open_wedges:
+                    kind, a = self.open_wedges.pop(e.staff)
+                    self._hairpin(kind, a, e)
+                if e.ped:
+                    yb = self.tops[-1] + 4 * IL + 3.0 * IL
+                    if e.ped == "start":
+                        self.add("pedal_mark", e.x + 0.6 * IL, yb, 2.8 * IL, 2.0 * IL)
+                    else:
+                        self.add("pedal_mark", e.x - 1.6 * IL, yb, 1.7 * IL, 1.7 * IL)
+        for name in ("segno", "coda"):
+            if M.get(name):
+                self.add(name, bar_x0 + 1.0 * IL, self.tops[0] - 3.0 * IL, 1.5 * IL, 2.0 * IL)
+
+    def _slur(self, a, b):
+        """An arc from a's heads to b's, on the side away from the stems."""
+        s = a.staff - 1
+        up = a.stem == "down" or (a.stem is None and b.stem == "down")
+        ya = (min(h["y"] for h in a.heads) - 1.0 * IL) if up else (max(h["y"] for h in a.heads) + 1.0 * IL)
+        yb = (min(h["y"] for h in b.heads) - 1.0 * IL) if up else (max(h["y"] for h in b.heads) + 1.0 * IL)
+        if up:
+            ya = min(ya, self._ext(a)[0] - 0.4 * IL) if a.stem == "up" else ya
+            yb = min(yb, self._ext(b)[0] - 0.4 * IL) if b.stem == "up" else yb
+        else:
+            ya = max(ya, self._ext(a)[1] + 0.4 * IL) if a.stem == "down" else ya
+            yb = max(yb, self._ext(b)[1] + 0.4 * IL) if b.stem == "down" else yb
+        xa, xb = a.heads[0]["x"] + 0.2 * IL, b.heads[0]["x"] - 0.2 * IL
+        bend = (-1 if up else 1) * min(2.0 * IL, 0.6 * IL + 0.08 * (xb - xa))
+        pts = []
+        for i in range(25):
+            u = i / 24
+            pts.append((xa + (xb - xa) * u, ya + (yb - ya) * u + bend * math.sin(math.pi * u)))
+        self.poly("slur", pts, 3)
+
+    def _hairpin(self, kind, a, b):
+        s = a.staff - 1
+        y = self.tops[s] + 4 * IL + 2.8 * IL
+        x0, x1 = a.x - 0.3 * IL, b.x + 0.6 * IL
+        g = self.add("hairpin", (x0 + x1) / 2, y, x1 - x0, 1.2 * IL, wedge=kind)
+        return g
 
     def _tie(self, x1, x2, y, stem):
         dy = 0.55 * IL if stem != "down" else -0.55 * IL
@@ -519,6 +672,7 @@ class Engraver:
         elif cls == "rest_half":
             cy = self.y_step(s, step) - 0.25 * IL
         g = self.add(cls, cx, cy, w * IL, h * IL)
+        e.rest_box = (g.y0, g.y1)
         for k in range(e.dots):
             self.add("dot_augmentation", g.x1 + 0.5 * IL + k * 0.6 * IL, cy - 0.3 * IL, 0.4 * IL, 0.4 * IL)
         e.stem = None
@@ -824,12 +978,26 @@ class Engraver:
                     p = np.array([[round(a), round(b)] for a, b in pts], np.int32)
                     cv2.polylines(masks[name], [p], False, 1, th)
         img = np.full((H, W), 255, np.uint8)
-        for name in ("staff_line", "ledger_line", "stem", "beam", "barline_thin", "barline_thick", "tie",
+        for name in ("staff_line", "ledger_line", "stem", "beam", "barline_thin", "barline_thick", "tie", "slur",
                      "tuplet_bracket", "ending_bracket", "ottava_line"):
             img[masks[name] > 0] = 0
         for g in self.glyphs:
             x0, y0, x1, y1 = int(g.x0), int(g.y0), int(g.x1), int(g.y1)
-            if g.cls.startswith("notehead"):
+            if g.cls == "hairpin":
+                ym, open_ = int(g.cy), (y0, y1)
+                tip = (x0, ym) if g.flags.get("wedge") == "cresc" else (x1, ym)
+                ends = [(x1, open_[0]), (x1, open_[1])] if tip[0] == x0 else [(x0, open_[0]), (x0, open_[1])]
+                for p in ends:
+                    cv2.line(img, tip, p, 0, 2)
+            elif g.cls == "tremolo" and g.flags.get("strokes"):
+                n = g.flags["strokes"]
+                sp = g.h / (n + 0.5)
+                for k in range(n):
+                    yc = g.cy + (k - (n - 1) / 2) * sp
+                    pts = np.array([[x0, yc + 0.05 * IL], [x1, yc - 0.3 * IL], [x1, yc],
+                                    [x0, yc + 0.35 * IL]], np.int32)
+                    cv2.fillPoly(img, [pts], 0)
+            elif g.cls.startswith("notehead"):
                 cv2.ellipse(img, (int(g.cx), int(g.cy)), (int(g.w / 2), int(g.h / 2)), -20, 0, 360, 0,
                             -1 if "black" in g.cls else 2)
                 cv2.ellipse(masks["notehead_any"], (int(g.cx), int(g.cy)), (int(g.w / 2), int(g.h / 2)), -20, 0,

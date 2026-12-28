@@ -417,3 +417,89 @@ def _measure_staff(ev, gray, profs, centers, sw, t0, il):
     st.support = support
     st.cut = cut
     return st
+
+
+# ---------------------------------------------------------------------- rescue
+# where a start-of-line clef's centre sits, in interlines below its staff's top
+# line (measured on the training truth over 5 fonts: +-0.1 interline)
+CLEF_TOP = {"clef_G": 2.12, "clef_F": 1.66, "clef_C": 2.0, "clef_G8vb": 2.6}
+HEADS = ("notehead_black", "notehead_half", "notehead_whole")
+
+
+def _start_clefs(objects, staves, il, W):
+    """The clefs that open the line, one per staff: (name, cx, cy)."""
+    cl = [(o[1], o[2], o[3]) for o in objects if o[1] in CLEF_TOP and o[6] >= 0.5]
+    if not cl:
+        return []
+    x_start = min(s.x0 for s in staves) if staves else min(c[1] for c in cl) - 2 * il
+    cl = [c for c in cl if c[1] - x_start < 5 * il and c[1] < 0.3 * W]
+    out = []
+    for c in sorted(cl, key=lambda c: c[2]):        # one clef per staff height
+        if not out or c[2] - out[-1][2] > 3 * il:
+            out.append(c)
+    return out
+
+
+def _covered(staves, cy, il):
+    return any(s.top - 0.5 * il <= cy <= s.bottom + 0.5 * il for s in staves)
+
+
+def _synthetic(top, il, x0, x1, W):
+    ys = np.tile((top + il * np.arange(5, dtype=np.float32))[:, None], (1, W)).astype(np.float32)
+    st = Staff(ys, x0, x1, max(1.0, 0.1 * il))
+    st.support = [0] * 5
+    st.synthetic = True
+    return st
+
+
+def rescue(gray, system, objects, line_mask=None, il_default=CANON_S):
+    """Staves the line finder missed where the network saw a clef opening a
+    line: staff lines faded, broken or gone (an old print, a thinned video
+    frame). First the network's staff_line mask joins the pixel evidence; a
+    staff still missing is placed from its clef (CLEF_TOP) and set on the
+    half-space grid its noteheads sit on. Returns `system` itself when
+    nothing was missing, else a new System."""
+    H, W = gray.shape[:2]
+    il = system.interline if system.staves else il_default
+    clefs = _start_clefs(objects, system.staves, il, W)
+    if not [c for c in clefs if not _covered(system.staves, c[2], il)]:
+        return system
+    best = system
+    if line_mask is not None:
+        lm = line_mask.astype(np.float32)
+        if lm.max() > 1.5:
+            lm = lm / 255.0
+        ev = np.maximum(_line_evidence(gray, None, il), lm)
+        alt = find_staves(gray, line_mask=ev, il_hint=il)
+        n0 = sum(_covered(system.staves, c[2], il) for c in clefs)
+        n1 = sum(_covered(alt.staves, c[2], il) for c in clefs)
+        if n1 > n0 and len(alt.staves) >= len(system.staves):
+            best = alt
+    staves = list(best.staves)
+    il = best.interline if staves else il
+    x0 = min((s.x0 for s in staves), default=None)
+    x1 = max((s.x1 for s in staves), default=None)
+    heads = [(o[2], o[3]) for o in objects if o[1] in HEADS and o[6] >= 0.5]
+    for name, cx, cy in clefs:
+        if _covered(staves, cy, il):
+            continue
+        top = cy - CLEF_TOP[name] * il
+        if top < 0 or top + 4 * il >= H or any(abs(top - s.top) < 4.5 * il for s in staves):
+            continue
+        # noteheads of this staff sit on lines and spaces: their offsets
+        # from the guessed lines, in half spaces, say how far the guess is off
+        mine = [(x, y) for x, y in heads if top - 1.5 * il <= y <= top + 5.5 * il and x > cx]
+        if len(mine) < 3:
+            continue                                     # a clef with no music: not a staff
+        r = [(y - top) / (0.5 * il) for _, y in mine]
+        off = float(np.median([v - round(v) for v in r])) * 0.5 * il
+        top += float(np.clip(off, -0.3 * il, 0.3 * il))
+        a = x0 if x0 is not None else max(0, int(cx - 2.0 * il))
+        b = x1 if x1 is not None else min(W - 1, int(max(x for x, _ in mine) + 1.5 * il))
+        staves.append(_synthetic(top, il, a, b, W))
+    if len(staves) == len(system.staves) and best is system:
+        return system
+    staves.sort(key=lambda s: s.top)
+    for k, s in enumerate(staves):
+        s.index = k
+    return System(staves, W, H, float(np.median([s.interline for s in staves])) if staves else il)

@@ -27,7 +27,7 @@ class PageSource:
 class Page:
     def __init__(self, img, systems, boxes, staves, interline, angle, scale):
         self.img = img            # normalized grayscale page (ink 0, paper 255)
-        self.systems = systems    # staves_.group_systems() groups on img
+        self.systems = systems    # staves_.link_systems() groups on img
         self.boxes = boxes        # (y0, y1, x0, x1) crop of each system
         self.staves = staves
         self.interline = interline  # staff spacing found before scaling (px), or None
@@ -216,25 +216,28 @@ def _scale_staff(s, fx, fy):
                 lw=max(1, int(round(s["lw"] * fy))))
 
 
-def find_staves(g, n_staves=2):
+def find_staves(g, n_staves=None):
     """staves_.find_staves on a page, made robust for photos: its line-spacing
     tolerance is tight, and noise or a beam touching a line can shift one line
     out of it at one scale but not another. Tries the page as is, at 0.8x and
     lightly blurred; keeps the reading with the most staves in systems.
     Returns (staves in g's coordinates, systems)."""
     best = None
+    dg = staves_.binarize(g)
     for k, v in enumerate((g, _resize(g, 0.8), cv2.GaussianBlur(g, (3, 3), 0))):
-        st = staves_.find_staves(staves_.binarize(v))
+        st = staves_.find_staves(dg if k == 0 else staves_.binarize(v))
         if v.shape != g.shape:
             st = [_scale_staff(s, g.shape[1] / v.shape[1], g.shape[0] / v.shape[0]) for s in st]
-        sy = staves_.group_systems(st, n_staves) if st else []
+        sy = staves_.link_systems(dg, st, n_staves)[0] if st else []
+        if n_staves:      # a hint: the reading that fits it best
+            sy = [s for s in sy if len(s) == n_staves] or sy
         key = (sum(len(s) for s in sy), len(st), -k)
         if best is None or key > best[0]:
             best = (key, st, sy)
     return best[1], best[2]
 
 
-def prepare_page(src, n_staves=2):
+def prepare_page(src, n_staves=None):
     """A PageSource -> Page at ~CANON_S px interline, straightened, with its
     systems found. Skew, curl and staves are found at the page's own (or the
     PDF probe's) resolution, where a noisy low-res photo still shows clean
@@ -276,9 +279,11 @@ def prepare_page(src, n_staves=2):
     fx, fy = big.shape[1] / g.shape[1], big.shape[0] / g.shape[0]
     staves = [_scale_staff(s, fx, fy) for s in staves]
     norm = whiten(big)
-    systems = staves_.group_systems(staves, n_staves) if staves else []
+    systems, links = staves_.link_systems(staves_.binarize(norm), staves, n_staves) if staves else ([], [])
     boxes = system_boxes(systems, norm.shape)
-    return Page(norm, systems, boxes, staves, interline, angle, scale)
+    page = Page(norm, systems, boxes, staves, interline, angle, scale)
+    page.links = links
+    return page
 
 
 def system_boxes(systems, shape):
