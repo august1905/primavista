@@ -19,8 +19,6 @@ import os
 import random
 import warnings
 
-import verovio
-
 warnings.filterwarnings("ignore")
 DATA = os.environ.get("PRIMAVISTA_DATA") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 INDEX = os.path.join(DATA, "corpus_index.json")
@@ -99,6 +97,35 @@ def _median_midi(stream_):
     return ps[len(ps) // 2] if ps else 60
 
 
+ATTR_CLASSES = ("Clef", "KeySignature", "TimeSignature")
+
+
+def carry_part_attributes(part):
+    """Move the clef, key and time signature that `Score.measures()` leaves
+    at the part level (offset 0, outside every measure: music21 >= 9 puts the
+    attributes in force at the excerpt's start there) into the first
+    measure, unless that measure has its own. Code that rebuilds a part
+    measure by measure (the grand-staff reduction) only sees what is inside
+    the measures: without this, every excerpt that did not start at the
+    piece's first bar lost its key and time signature while the notes kept
+    their sounding accidentals, so the truth was in a key the picture never
+    drew."""
+    ms = list(part.getElementsByClass("Measure"))
+    if not ms:
+        return part
+    first = ms[0]
+    for cls in ATTR_CLASSES:
+        loose = [e for e in part.getElementsByClass(cls) if e.offset == 0]
+        if not loose:
+            continue
+        has = any(e.offset == 0 for e in first.recurse().getElementsByClass(cls))
+        for e in loose:
+            part.remove(e)
+        if not has:
+            first.insert(0, loose[-1])
+    return part
+
+
 def _merge_parts(upper, lower, stems=True):
     """Two single-voice parts -> one part, two voices per measure."""
     from music21 import stream
@@ -173,6 +200,8 @@ def excerpt(i, rng, n_bars=None):
     lo, hi = nums[min(a, len(nums) - 1)], nums[min(a + n_bars - 1, len(nums) - 1)]
     ex = sc.measures(lo, hi)
     parts = list(ex.parts)
+    for p in parts:
+        carry_part_attributes(p)
     new = stream.Score()
     new.metadata = metadata.Metadata()
     new.metadata.title = ""
@@ -193,16 +222,88 @@ def excerpt(i, rng, n_bars=None):
     else:
         new.insert(0, copy.deepcopy(parts[0]))
         kind = "single"
+    mei = _to_mei(new, rng)
+    return mei, {"kind": "corpus", "path": os.path.relpath(ent["path"], os.path.dirname(_m21().__file__)),
+                 "group": ent["group"], "layout": kind, "bars": [lo, hi]}
+
+
+def _to_mei(new, rng):
+    """music21 score -> MusicXML -> Verovio's MEI (lyrics kept a quarter of
+    the time, part names dropped)."""
     _strip(new, rng, keep_lyrics=rng.random() < 0.25)
     from music21.musicxml.m21ToXml import GeneralObjectExporter
+    import verovio
     xml = GeneralObjectExporter(new).parse().decode("utf-8")
     tk = verovio.toolkit()
     tk.setOptions({"header": "none", "footer": "none"})
     if not tk.loadData(xml):
         raise RuntimeError("verovio could not import the excerpt")
-    mei = tk.getMEI()
-    return mei, {"kind": "corpus", "path": os.path.relpath(ent["path"], os.path.dirname(_m21().__file__)),
-                 "group": ent["group"], "layout": kind, "bars": [lo, hi]}
+    return tk.getMEI()
+
+
+SONG_LAYOUTS = (("voice_piano", 0.4), ("piano", 0.4), ("voice", 0.2))
+
+
+MIN_EXCERPT_NOTES = 12
+
+
+def excerpt_file(path, rng, layout=None, n_bars=None):
+    """A song score (voice(s) + piano, e.g. OpenScore Lieder) as MusicXML ->
+    (MEI string, meta) of an excerpt of 6-20 bars, laid out as
+    "voice_piano" (every staff), "piano" (the piano's two staves, braced)
+    or "voice" (the first staff alone). The file is data: music21 parses
+    it, nothing in it is run."""
+    from music21 import converter, layout as m21layout, metadata, stream
+    sc = converter.parse(path)
+    parts = list(sc.parts)
+    if not parts:
+        raise ValueError("no parts")
+    piano = [p for p in parts[-2:] if isinstance(p, stream.PartStaff)]
+    if len(piano) != 2 or not sum(len(p.recurse().notes) for p in piano):
+        piano = None            # none, or not filled in (some scores have only the voice)
+    if layout is None:
+        opts = [(k, w) for k, w in SONG_LAYOUTS if piano or k == "voice"]
+        x, acc = rng.random() * sum(w for _, w in opts), 0.0
+        layout = opts[-1][0]
+        for k, w in opts:
+            acc += w
+            if x < acc:
+                layout = k
+                break
+    if layout != "voice" and piano is None:
+        raise ValueError("no two-staff piano part")
+    first = parts[0].getElementsByClass("Measure")
+    nums = [m.number for m in first]
+    nm = len(nums)
+    if nm < 4:
+        raise ValueError("too short")
+    n_bars = n_bars or rng.randint(6, 20)
+    a = rng.randint(0, max(0, nm - n_bars)) if nm > n_bars else 0
+    lo, hi = nums[min(a, nm - 1)], nums[min(a + n_bars - 1, nm - 1)]
+    ex = sc.measures(lo, hi)
+    eparts = list(ex.parts)
+    for p in eparts:
+        carry_part_attributes(p)
+    if layout == "voice":
+        keep = [eparts[0]]
+    elif layout == "piano":
+        keep = eparts[-2:]
+    else:
+        keep = eparts
+    if len(keep) > 3:
+        raise ValueError(f"{len(keep)} staves")
+    if sum(len(p.recurse().notes) for p in keep) < MIN_EXCERPT_NOTES:
+        raise ValueError("too few notes")
+    new = stream.Score()
+    new.metadata = metadata.Metadata()
+    new.metadata.title = ""
+    ps = [copy.deepcopy(p) for p in keep]
+    for p in ps:
+        new.insert(0, p)
+    if layout != "voice":
+        new.insert(0, m21layout.StaffGroup(ps[-2:], symbol="brace", barTogether=True))
+    mei = _to_mei(new, rng)
+    return mei, {"layout": layout, "bars": [lo, hi], "staves": len(ps)}
 
 
 if __name__ == "__main__":

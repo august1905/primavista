@@ -75,3 +75,19 @@ def test_the_network_line_mask_finds_faint_lines():
     got = staff.rescue(img, staff.find_staves(img), _objects(), line_mask=mask)
     assert [round(s.top) for s in got.staves] == [170, 420]
     assert not any(getattr(s, "synthetic", False) for s in got.staves)   # measured, not placed
+
+
+def test_a_staff_cut_by_the_bottom_edge_does_not_crash():
+    """Regression: a system image whose crop ends inside the next staff (its
+    top lines visible, the rest cut off) crashed find_staves with an empty
+    line window; 2 of the 1,493 OLiMPiC scanned test systems read nothing."""
+    h, w = 200, 800
+    for cut in (3, 4):
+        img = np.full((h, w), 255, np.uint8)
+        for k in range(5):
+            img[30 + 20 * k:32 + 20 * k, 20:780] = 0
+        base = h - 1 - (cut - 1) * 20 - 2
+        for k in range(cut):
+            img[base + 20 * k:base + 20 * k + 2, 20:780] = 0
+        system = staff.find_staves(img)          # (the cut staff may count when 4 lines show)
+        assert system.staves and abs(system.staves[0].line_y(0, 400) - 30.5) < 1.5

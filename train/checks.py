@@ -154,6 +154,7 @@ def check(img, mask, gt):
             st["ottava_ok"].append(int(ok))
             if not ok:
                 probs.append(f"note {n['id']} midi {n['midi']} written {written} ottava {k}")
+    probs += spelling_problems(gt)
     out = {}
     for k, v in st.items():
         v = np.array(v, np.float64)
@@ -162,3 +163,95 @@ def check(img, mask, gt):
         else:
             out[k] = {"n": len(v), "mean": round(float(v.mean()), 3), "min": round(float(v.min()), 3)}
     return out, probs
+
+
+# ---------------------------------------------------------------- readable truth
+SHARP_ORDER = "fcgdaeb"
+
+
+def key_alter(pname, fifths):
+    """Alteration (semitones) the key signature gives a letter."""
+    f = fifths or 0
+    if f > 0:
+        return 1 if pname in SHARP_ORDER[:f] else 0
+    if f < 0:
+        return -1 if pname in SHARP_ORDER[::-1][:-f] else 0
+    return 0
+
+
+def spelling_problems(gt):
+    """Truth pitches a reader cannot get from the picture.
+
+    1. Key signature: a line whose key (truth) is not 0 must draw a key
+       signature with that many accidentals at its start, on every staff.
+    2. Every note: its sounding alteration (accid_ges) must be the one the
+       drawn key signature, the accidentals drawn earlier in its bar on its
+       staff (same letter and octave), or its own accidental give. Tied-over
+       notes inherit theirs and are skipped, as are notes whose letter had an
+       accidental in another octave earlier in the bar (conventions differ).
+
+    A corpus excerpt that lost its key signature while its notes kept their
+    sharps fails both (bench v1 had 7 such lines: 134 notes no reader could
+    get right)."""
+    probs = []
+    meas = gt.get("measures") or []
+    if not meas:
+        return probs
+    key_of = {m["index"]: m.get("key") or 0 for m in meas}
+    first = meas[0]["index"]
+    k0 = key_of[first]
+    if k0:
+        for s in range(gt["layout"]["n_staves"]):
+            ks = [k for k in gt.get("keysigs", []) if k["staff"] == s and k.get("measure") == first]
+            if not any(k.get("n") == abs(k0) for k in ks):
+                probs.append(f"spelling: staff {s} key {k0} but no key signature of {abs(k0)} drawn at the start")
+    order = sorted(gt.get("notes", []), key=lambda n: (n["measure"], n.get("staff", 0), F(n["onset"]),
+                                                       0 if n.get("grace") else 1))
+    memory, touched = {}, {}
+    for n in order:
+        if n.get("pname") is None or n.get("oct") is None:
+            continue
+        bar = (n["measure"], n.get("staff", 0))
+        ges = ALTER.get(n.get("accid_ges"), 0) if n.get("accid_ges") else 0
+        if n.get("accid"):
+            exp = ALTER.get(n["accid"], 0)
+            memory[bar + (n["pname"], n["oct"])] = exp
+            touched.setdefault(bar + (n["pname"],), set()).add(n["oct"])
+        elif n.get("tie_stop"):
+            touched.setdefault(bar + (n["pname"],), set()).add(None)
+            continue
+        elif bar + (n["pname"], n["oct"]) in memory:
+            exp = memory[bar + (n["pname"], n["oct"])]
+        elif touched.get(bar + (n["pname"],)):
+            continue
+        else:
+            exp = key_alter(n["pname"], key_of.get(n["measure"], 0))
+        if ges != exp:
+            probs.append(f"spelling: note {n['id']} m{n['measure']} sounds {n['pname']}{n['oct']} "
+                         f"alter {ges}, the picture gives {exp}")
+    return probs
+
+
+# classes a reader needs to get the notes; a crop that cuts one of these
+# (outside every band) hides part of the truth
+NEEDED = (T.NOTEHEADS | T.RESTS | T.ACCIDENTALS | T.CLEFS | T.TIME_SIG | T.FLAGS | T.TUPLET_NUMS
+          | {T.CLASSES[n] for n in ("dot_augmentation", "ottava_8va", "ottava_8vb", "ottava_15ma",
+                                    "ottava_15mb")})
+VISIBLE_MIN = 0.95
+
+
+def cut_problems(gt):
+    """Own notes or reading-relevant symbols the system crop cuts away
+    (a note with no head in the image, a symbol less than 95% inside).
+    Symbols of a neighbouring system that intrude ("foreign") don't count."""
+    probs = []
+    for n in gt.get("notes", []):
+        if not n.get("head"):
+            probs.append(f"cut: note {n['id']} m{n['measure']} has no head in the image")
+    for o in gt.get("objects", []):
+        if o.get("foreign") or o["cls"] not in NEEDED:
+            continue
+        c = o.get("clipped")
+        if c is not None and c < VISIBLE_MIN:
+            probs.append(f"cut: {o['name']} {o.get('owner')} only {c:.2f} visible")
+    return probs

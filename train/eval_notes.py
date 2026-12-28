@@ -1,24 +1,32 @@
-"""Score the whole reader (network + rhythm solver) on the bench: notes, bars.
+"""Score the whole reader (network + rhythm solver) on a bench: notes, bars.
 
-    python train/eval_notes.py [--workers 3] [--context] [--out results.json] [--keep DIR]
+    python train/eval_notes.py [--workers 3] [--context] [--bench DIR] [--model FILE] [--out results.json] [--keep DIR]
 
 By default every bench image is read on its own, with nothing carried in from
 a previous system. --context gives each line the key and meter in force at its
 start (from its truth), as when a whole piece is read in order. Prints a table
 per degradation (see scoring.py for the measures); --out keeps every line's
-counts, to compare two runs line by line; --keep DIR keeps every line's
-MusicXML as DIR/NNNN.musicxml (for train/eval_marks.py --xml DIR)."""
+counts, to compare two runs line by line.
+
+The bench folder is --bench, else $PRIMAVISTA_BENCH, else <data>/bench (bench
+v1). Other benches made by make_eval.py (bench_v2, ablation, rareval) have the
+same layout: NNNN.png (degraded), NNNN.json (truth, with "degradation").
+--model reads with another network file (default: the shipped one). --keep DIR keeps
+every line's MusicXML as DIR/NNNN.musicxml (for train/eval_marks.py --xml DIR)."""
 import argparse
 import json
 import os
 import sys
 import tempfile
+import time
 from concurrent.futures import ProcessPoolExecutor
 from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
-BENCH = os.path.join(os.environ.get("PRIMAVISTA_DATA") or os.path.join(os.path.dirname(HERE), "data"), "bench")
+DATA = os.environ.get("PRIMAVISTA_DATA") or os.path.join(os.path.dirname(HERE), "data")
+BENCH = os.environ.get("PRIMAVISTA_BENCH") or os.path.join(DATA, "bench")
+KINDS = ("clean", "scan", "video")
 
 
 def truth_state(gt):
@@ -50,7 +58,10 @@ def truth_state(gt):
 
 
 def one(job):
-    stem, context, keep = job
+    stem, context = job[:2]
+    model_path = job[2] if len(job) > 2 else None
+    threads = job[3] if len(job) > 3 else 3
+    keep = job[4] if len(job) > 4 else None
     import torch
     import musicxml_events
     import scoring
@@ -58,9 +69,11 @@ def one(job):
     with open(stem + ".json", encoding="utf-8") as f:
         gt = json.load(f)
     pred, err = None, ""
+    cpu0, wall0 = time.process_time(), time.perf_counter()
     try:
-        model = reader.load_model(log=lambda *_: None)
-        torch.set_num_threads(3)
+        model = reader.load_model(model_path, log=lambda *_: None)
+        torch.set_num_threads(threads)
+        cpu0, wall0 = time.process_time(), time.perf_counter()
         state = truth_state(gt) if context else {}
         res, _, _ = reader.read_array(detections.read_gray(stem + ".png"), model, state=state)
         with tempfile.TemporaryDirectory() as d:
@@ -71,32 +84,68 @@ def one(job):
                 shutil.copyfile(xml, os.path.join(keep, os.path.basename(stem) + ".musicxml"))
     except Exception as e:  # noqa: BLE001 - a failed read scores zero
         err = f"{type(e).__name__}: {e}"
+    cpu, wall = time.process_time() - cpu0, time.perf_counter() - wall0
     kind = (gt.get("degradation") or {}).get("kind", "clean")
-    return os.path.basename(stem), kind, scoring.compare(pred, scoring.truth_measures(gt)), err
+    counts = scoring.compare(pred, scoring.truth_measures(gt))
+    counts["cpu_s"], counts["wall_s"] = round(cpu, 3), round(wall, 3)
+    return os.path.basename(stem), kind, counts, err
 
 
-def main():
+def bench_stems(bench, ids=None):
+    stems = sorted(os.path.join(bench, f[:-5]) for f in os.listdir(bench)
+                   if f.endswith(".json") and f[:-5].isdigit())
+    if ids is not None:
+        ids = set(ids)
+        stems = [s for s in stems if os.path.basename(s) in ids]
+    return stems
+
+
+def run(bench=BENCH, context=False, workers=3, model=None, threads=3, ids=None, keep=None):
+    """Read every line of a bench -> [(id, kind, counts, error)] in id order."""
+    stems = bench_stems(bench, ids)
+    if keep:
+        os.makedirs(keep, exist_ok=True)
+    jobs = [(s, context, model, threads, keep) for s in stems]
+    if workers <= 1:
+        return [one(j) for j in jobs]
+    with ProcessPoolExecutor(workers) as ex:
+        return list(ex.map(one, jobs))
+
+
+def missed(counts):
+    return int(round(counts.get("n_truth", 0) - counts.get("tp_po", 0)))
+
+
+def table(got):
+    """{kind: summary + missed} for clean / scan / video / all."""
     import scoring
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--workers", type=int, default=3)
-    ap.add_argument("--context", action="store_true")
-    ap.add_argument("--out")
-    ap.add_argument("--keep", metavar="DIR", help="keep each line's MusicXML here")
-    a = ap.parse_args()
-    if a.keep:
-        os.makedirs(a.keep, exist_ok=True)
-    stems = sorted(os.path.join(BENCH, f[:-5]) for f in os.listdir(BENCH) if f.endswith(".json") and f[:-5].isdigit())
-    with ProcessPoolExecutor(a.workers) as ex:
-        got = list(ex.map(one, [(s, a.context, a.keep) for s in stems]))
-    for i, _, _, err in got:
-        if err:
-            print(f"{i}: {err}", file=sys.stderr)
-    for kind in ("clean", "scan", "video", "all"):
+    out = {}
+    for kind in KINDS + ("all",):
         cs = [c for _, k, c, _ in got if kind in (k, "all")]
         if cs:
             s = scoring.summarize(cs)
-            print(f"{kind:6} {len(cs):4} systems  note F1 {s['pitch_onset']['F1']:.4f}  exact bars "
-                  f"{s['exact_bar_rate']:.4f}  failed {s['read_failed']}")
+            s["missed"] = sum(missed(c) for c in cs)
+            out[kind] = s
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--threads", type=int, default=3, help="torch threads per worker")
+    ap.add_argument("--context", action="store_true")
+    ap.add_argument("--bench", default=BENCH, help="bench folder (default $PRIMAVISTA_BENCH or <data>/bench)")
+    ap.add_argument("--model", default=None, help="network file (default: the shipped model)")
+    ap.add_argument("--out")
+    ap.add_argument("--keep", metavar="DIR", help="keep each line's MusicXML here")
+    a = ap.parse_args()
+    got = run(a.bench, a.context, a.workers, a.model, a.threads, keep=a.keep)
+    for i, _, _, err in got:
+        if err:
+            print(f"{i}: {err}", file=sys.stderr)
+    for kind, s in table(got).items():
+        print(f"{kind:6} {s['systems']:4} systems  note F1 {s['pitch_onset']['F1']:.4f}  exact bars "
+              f"{s['exact_bar_rate']:.4f}  missed {s['missed']}  failed {s['read_failed']}")
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
             json.dump(got, f)

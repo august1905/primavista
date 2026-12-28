@@ -8,6 +8,10 @@ Training/val images are clean (degrade.py runs on the fly in training).
 Seeds: train scores use seeds 0.., val 5_000_000.., bench 9_000_000..;
 corpus pieces with index % 10 == 0 are held out of train (val/bench only).
 About 85 % procedural scores, 15 % corpus excerpts; fonts in rotation.
+Lines whose truth pitches don't follow from what is drawn are dropped
+(checks.spelling_problems); bench crops keep their own notes and bench lines
+that still cut a note are dropped (checks.cut_problems). make_eval.py makes
+the newer evaluation sets.
 manifest.jsonl: one line per sample (id, source, font, staves, size, counts,
 problems from checks.py).
 """
@@ -26,6 +30,7 @@ sys.path.insert(0, HERE)
 DATA = os.environ.get("PRIMAVISTA_DATA") or os.path.join(os.path.dirname(HERE), "data")
 SEED_BASE = {"train": 0, "val": 5_000_000, "bench": 9_000_000}
 P_CORPUS = 0.15
+EVAL_SPLITS = ("bench",)   # crops keep their own notes; lines that cut any are dropped
 
 
 def job_spec(split, i):
@@ -69,7 +74,9 @@ def work(spec):
         else:
             mei, meta = scoregen.generate(seed)
             source = {"kind": "gen", "seed": seed, "style": meta["style"]}
-        samples = render.render_score(mei, rng, font=font, source=source, check=spec.get("check", False))
+        evaluation = spec["split"] in EVAL_SPLITS
+        samples = render.render_score(mei, rng, font=font, source=source, check=spec.get("check", False),
+                                      keep_own=evaluation)
     except Exception as e:
         return {"spec": spec, "error": f"{type(e).__name__}: {e}", "tb": traceback.format_exc()[-800:],
                 "samples": [], "dt": time.time() - t0}
@@ -82,6 +89,10 @@ def work(spec):
         stats, probs = checks.check(s.img, s.mask, s.gt)
         if spec["kind"] == "corpus" and any("voice sums" in p for p in probs):
             continue     # corpus import gaps (hidden rests, unmetered bars): keep the truth exact
+        if any(p.startswith("spelling") for p in probs):
+            continue     # truth pitches the picture does not give (a lost key signature, ...)
+        if evaluation and checks.cut_problems(s.gt):
+            continue     # an evaluation line must show every note it is scored on
         s.gt["checks"]["problems"] = probs[:50]
         stem = os.path.join(tmp, f"{seed}_{k}")
         rec = {"stem": stem, "font": s.gt["render"]["font"], "n_staves": s.gt["layout"]["n_staves"],

@@ -786,9 +786,46 @@ def _system_dicts(page, sy):
     return out
 
 
-def bands(dark, norm, system, prev_sys, next_sys, layout):
+OWN_MARGIN = 0.5    # staff spaces kept beyond the system's own outermost symbol
+
+
+def own_extent(page, j):
+    """(top, bottom) page y of what a reader needs from system j: noteheads,
+    rests, accidentals, clefs, time signatures, flags, dots, tuplet numbers,
+    ottava marks, stems, beams, ledger lines, tuplet brackets and ottava
+    lines. Text (lyrics, chord symbols, dynamics, tempo) does not count.
+    None when the system has none of them."""
+    import checks
+    ys = []
+    for o in page.objects:
+        if o["sys"] == j and o["cls"] in checks.NEEDED:
+            ys += [o["box"][1], o["box"][3]]
+    for ln in page.lines:
+        if ln["sys"] != j:
+            continue
+        k = ln["kind"]
+        if k == "ledger":
+            ys.append(ln["y"])
+        elif k == "stem":
+            ys += [ln["y0"], ln["y1"]]
+        elif k == "beam":
+            ys += [p[1] for p in ln["poly"]]
+        elif k in ("tuplet_bracket", "ottava_line"):
+            ys += [p[1] for p in ln["pts"]]
+    return (min(ys), max(ys)) if ys else None
+
+
+def bands(dark, norm, system, prev_sys, next_sys, layout, need=None):
     """Replica of staves.canonicalize's band geometry (f = 1). Returns
-    (x0, x1, W, [(up, lo, y_dst)]) or None."""
+    (x0, x1, W, [(up, lo, y_dst)]) or None.
+
+    need: (top, bottom) page rows the system's own symbols occupy
+    (own_extent). Given, the outer edges move past the midpoint to the
+    neighbouring system when that midpoint would cut them, up to the
+    layout's margins (8.5 spaces above, 6.5 below), plus OWN_MARGIN; the
+    neighbour's symbols then intrude, as on a real page. Without it a
+    crowded page cut high notes off the line below (bench v1 line 0015 lost
+    four noteheads and half of three more, and the truth still had them)."""
     V = VIDEO
     S = float(np.mean([s["S"] for s in system]))
     pa, pb = V._paper_span(norm, system, S)
@@ -821,6 +858,10 @@ def bands(dark, norm, system, prev_sys, next_sys, layout):
             if barrier[y]:
                 lo = y - 0.4 * S
                 break
+        if need is not None and k == 0:
+            up = min(up, max(np.floor(need[0] - OWN_MARGIN * S), st["top"] - V.MARGIN_TOP * S))
+        if need is not None and k == n - 1:
+            lo = max(lo, min(np.ceil(need[1] + OWN_MARGIN * S), st["bot"] + V.MARGIN_BOT * S))
         up = int(max(0, np.ceil(up) - (1 if k else 0)))
         lo = int(min(dark.shape[0], lo + (1 if k < n - 1 else 0)))
         y_dst = int(round(layout.tops[k] - (st["top"] - up)))
@@ -950,8 +991,13 @@ def layout_for(page_systems, n_staves, rng, jitter=True):
     return VIDEO.Layout(n_staves, gaps)
 
 
-def render_score(mei, rng, font=None, source=None, max_pages=3, check=True, opts=None):
-    """MEI string -> list of Sample (one per system)."""
+def render_score(mei, rng, font=None, source=None, max_pages=3, check=True, opts=None, keep_own=False):
+    """MEI string -> list of Sample (one per system).
+
+    keep_own: cut every system so its own symbols stay in the image (see
+    bands); for evaluation lines, whose truth must be readable. Training
+    lines keep the reader's own cut (staves.canonicalize), sliced notes
+    and all, since that is what the reader is given."""
     sem = meisem.parse(mei)
     n_staves = max([n["staff"] for n in sem["notes"]] + [n["staff"] for n in sem["rests"]] + [1])
     if opts is None:
@@ -996,15 +1042,24 @@ def render_score(mei, rng, font=None, source=None, max_pages=3, check=True, opts
             bb = bands(dark, norm, sd, prev_, next_, layout)
             if bb is None:
                 continue
+            moved = False
+            if keep_own:
+                need = own_extent(page, j)
+                if need is not None:
+                    bb2 = bands(dark, norm, sd, prev_, next_, layout, need=need)
+                    moved = bb2[3] != bb[3]
+                    bb = bb2
             x0, x1, W, bnds = bb
             img = paste(norm, x0, W, bnds, layout.h, 255, np.minimum)
-            if check:
+            if check and not moved:
                 ref = VIDEO.canonicalize(dark, norm, sd, prev_, next_, layout)
                 if ref is None or ref.shape != img.shape or not np.array_equal(ref, img):
                     raise AssertionError("cut differs from staves.canonicalize")
             msk = paste(mask, x0, W, bnds, layout.h, 0, np.bitwise_or)
             cut = Cut(x0, W, layout.h, bnds, sd)
             gt = build_gt(page, j, cut, layout, sd, sem, notes_by_id, rests_by_id, meas_by_id, opts, extra)
+            if keep_own:
+                gt["layout"]["cut"]["kept_own"] = moved
             gt["source"] = dict(source or {}, page=p, system=j, n_systems_page=len(page.systems),
                                 n_pages=n_pages)
             gt["checks"] = {"verovio_mismatch": problems[:20], "unknown_svg": dict(page.unknown)}

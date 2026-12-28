@@ -42,7 +42,8 @@ from primavista import net as rnet            # noqa: E402
 
 REPO = HERE.parent
 DEFAULT_CKPT = REPO / "primavista" / "models" / "reader.safetensors"
-BENCH = Path(os.environ.get("PRIMAVISTA_DATA") or HERE.parent / "data") / "bench"
+BENCH = Path(os.environ.get("PRIMAVISTA_BENCH")
+             or Path(os.environ.get("PRIMAVISTA_DATA") or HERE.parent / "data") / "bench")
 REAL_GLOB = ""
 TOL_IL = 0.3
 

@@ -290,7 +290,7 @@ def _measure_staff(ev, gray, profs, centers, sw, t0, il):
             g = y0 + i * il
             a, b = int(max(0, np.floor(g - 0.3 * il))), int(min(H, np.ceil(g + 0.3 * il) + 1))
             w = p[a:b]
-            if w.max() < 0.3:
+            if w.size == 0 or w.max() < 0.3:      # (a staff cut by the image's edge)
                 ok.append(None)
                 continue
             w = np.where(w >= 0.5 * w.max(), w, 0)

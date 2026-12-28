@@ -8,11 +8,16 @@ network; training needs an NVIDIA GPU (a laptop 4070 was used).
     python corpus.py index                  # once: list the pieces music21 comes with
     python make_data.py train --count 40000 # about 2 hours with 12 processes, 5 GB
     python make_data.py val --count 1000
-    python make_data.py bench               # 300 test images
+    python make_data.py bench               # 300 test images (bench v1)
+    python sources.py <data>/sources        # licence manifests of downloaded music
+    python make_eval.py bench_v2            # bench v1 without music21's corpus
+    python make_eval.py ablation            # 1,000 lines, rare content enriched
+    python make_eval.py rareval             # >= 50 objects of every class
     python repair.py train --manifest       # redraw what the checks flagged
     python train_reader.py --run r1 --steps 60000 --bs 16
     python eval_reader.py --ckpt ../data/runs/r1/best.safetensors
-    python eval_notes.py                    # notes and bars, with the shipped model
+    python eval_notes.py --bench <data>/bench_v2 --context   # notes and bars
+    python scorecard.py --model FILE        # bench_v2 alone + in context, filed
 
 Data goes to `data/` next to this folder, or to `$PRIMAVISTA_DATA`. Text fonts
 come from the Windows font folder, or `$PRIMAVISTA_FONTS`. The music fonts that
@@ -31,6 +36,8 @@ draw notes inside text (Leland, Bravura, ...) go in `data/fonts/` as `.ttf`.
 | `degrade.py` | makes clean images look like video frames or old prints |
 | `reader_data.py`, `train_reader.py`, `eval_reader.py` | the network |
 | `eval_notes.py`, `scoring.py`, `musicxml_events.py` | score the finished music |
+| `make_eval.py`, `sources.py` | evaluation sets; licences of downloaded music |
+| `scorecard.py` | scores a model with confidence intervals, keeps a results table |
 
 ## Where the training music came from
 
@@ -40,6 +47,43 @@ chorales, string quartets, Renaissance music and folk tunes. The music itself is
 old, but some of those encodings have their own terms, and some of them restrict
 commercial use. The corpus is not in this repository. If that matters to you,
 train with `make_data.py train --only gen`.
+
+Until December 2026 most corpus excerpts that did not start at bar 1 lost their
+key and time signature (music21 keeps the ones in force outside the excerpt's
+first measure, and the grand-staff reduction copied measures only), so their
+truth held sharps and flats the picture never drew. In the 40,700-line
+training set 1,692 of the 6,200 corpus lines fail the new check (1,565 of them
+grand-staff reductions), against 1 of 3,000 generated lines; in bench v1, 15
+of its 35 corpus lines (7 of them with a lost key signature).
+`corpus.carry_part_attributes` fixes new excerpts, and `checks.spelling_problems`
+now rejects any line whose truth pitches don't follow from what is drawn.
+
+## Evaluation sets
+
+| set | lines | what |
+|---|---|---|
+| bench (v1) | 300 | kept as made, for comparison with old numbers |
+| bench_v2 | 300 | bench v1's design, ids, seeds and degradations; generated lines cut with the crop rule below (lines it doesn't touch are pixel-identical to v1); the 35 lines from music21's corpus replaced by OpenScore Lieder songs (CC0) |
+| ablation | 1,000 | a third each clean / scan / video; strata of octave clefs, ottava marks, tuplets, grace notes, multi-voice, arpeggios, cut edges (80 each), songs (60), ordinary lines (380); every line lists all its features |
+| rareval | varies | generator knobs turned up in rotation; lines chosen until every class the generator draws often enough has at least 50 objects (rarer ones are listed in `info.json`), for checkpoint selection; an interrupted build resumes |
+
+Every evaluation line passes `checks.spelling_problems` (each truth pitch
+follows from the drawn key signature, accidentals and bar memory) and
+`checks.cut_problems` (no note or reading symbol cut by the crop; the
+ablation stratum `cut_edge` keeps the reader's own cut on purpose). Their
+crops keep the system's own notes (`render_score(keep_own=True)`): the band
+edge moves past the midpoint to the neighbouring system, up to the layout's
+margin, when that midpoint would cut a note.
+
+Song excerpts come from OpenScore Lieder (CC0) scores that PDMX carries as
+MusicXML; `sources.py` puts a fifth of them (by id) in an evaluation pool
+that training must not use. Seeds: bench_v2 songs 9,500,000+, its new
+generated lines 9,600,000+, ablation 20,000,000+, rareval 30,000,000+.
+
+`scorecard.py` reads bench_v2 alone and in context, prints note F1, exact
+bars and missed notes per degradation with 95% bootstrap intervals, and the
+paired difference to a baseline record; it appends model hash, git commit,
+bench versions and scores to `<data>/results/results.jsonl`.
 
 ## How a sample is made
 

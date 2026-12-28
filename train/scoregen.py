@@ -186,6 +186,7 @@ DEFAULT_KNOBS = {
     "p_tuplets": 0.35,
     "p_ties": 0.55,
     "p_ottava": 0.18,
+    "p_ottava15": 0.12,     # share of ottava bars that are 15ma / 15mb
     "p_clef_change": 0.2,
     "p_cross_staff": 0.08,
     "p_two_voices": 0.35,
@@ -198,6 +199,7 @@ DEFAULT_KNOBS = {
     "p_double_acc": 0.08,
     "p_rare_clef": 0.04,
     "measures": (8, 26),
+    "meters": None,         # [(count, unit, sym, weight)] instead of METERS
 }
 
 METERS = [  # (count, unit, sym, weight)
@@ -502,7 +504,7 @@ class Gen:
                                     (-4, 4), (5, 2.5), (-5, 2.5), (6, 1.5), (-6, 1.5), (7, 0.7), (-7, 0.7)])
         self.minor = rng.random() < 0.3
         self.ascii_chords = rng.random() < 0.25
-        mt = wchoice(rng, [((c, u, s), w) for c, u, s, w in METERS])
+        mt = wchoice(rng, [((c, u, s), w) for c, u, s, w in self.k["meters"] or METERS])
         if self.style == "baroque" and mt[1] == 8 and rng.random() < 0.5:
             mt = (4, 4, None)
         self.meter = mt
@@ -595,7 +597,8 @@ class Gen:
         change_at = rng.randint(n // 3, n - 2) if self.f["meter_change"] and n > 5 else None
         for i in range(n):
             if i == change_at:
-                cur = wchoice(rng, [((c, u, s), w) for c, u, s, w in METERS if (c, u, s) != cur])
+                cur = wchoice(rng, [((c, u, s), w) for c, u, s, w in self.k["meters"] or METERS
+                                    if (c, u, s) != cur])
             meters.append(cur)
         self.meters = meters
         self.keys = []
@@ -663,7 +666,7 @@ class Gen:
             up = clef.startswith("treble") or clef in ("alto", "tenor")
             for i in range(a, b):
                 if self.meas_clef[s][i] == self.clefs[s]:
-                    self.ottava[s][i] = (2 if rng.random() < 0.12 else 1) * (1 if up else -1)
+                    self.ottava[s][i] = (2 if rng.random() < self.k["p_ottava15"] else 1) * (1 if up else -1)
             if self.mr_span:
                 for i in range(self.mr_span[0] - 1, min(n, sum(self.mr_span) + 1)):
                     if i >= 0:
