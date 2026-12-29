@@ -25,6 +25,7 @@ Coordinates in the ground truth are continuous pixel coordinates: pixel
 """
 import glob
 import importlib.util
+import json as _json
 import math
 import os
 import random
@@ -287,6 +288,20 @@ TEXT_CLASS = {"harm": "chord_symbol", "fing": "fingering", "mNum": "measure_numb
               "dir": "text_other", "syl": "lyric", "voltaBracket": "ending_number", "dynam": "dynamic",
               "reh": "text_other", "label": "text_other", "labelAbbr": "text_other", "pgHead": "text_other",
               "pgFoot": "text_other", "verse": "lyric", "ending": "ending_number"}
+# SMuFL dynamics (U+E520..U+E53D): the letters each glyph draws
+DYNAMIC_GLYPHS = {"E520": "p", "E521": "m", "E522": "f", "E523": "r", "E524": "s", "E525": "z", "E526": "n",
+                  "E527": "pppppp", "E528": "ppppp", "E529": "pppp", "E52A": "ppp", "E52B": "pp", "E52C": "mp",
+                  "E52D": "mf", "E52E": "pf", "E52F": "ff", "E530": "fff", "E531": "ffff", "E532": "fffff",
+                  "E533": "ffffff", "E534": "fp", "E535": "fz", "E536": "sf", "E537": "sfp", "E538": "sfpp",
+                  "E539": "sfz", "E53A": "sfzp", "E53B": "sffz", "E53C": "rf", "E53D": "rfz"}
+
+
+def dynamic_text(codes):
+    """The text of a dynamic drawn with SMuFL glyphs (codes "E52D" ...);
+    an unknown glyph reads as "?"."""
+    return "".join(DYNAMIC_GLYPHS.get(c.upper(), "?") for c in codes)
+
+
 LEAVES = {"path", "use", "polygon", "polyline", "ellipse", "rect", "text", "circle", "line"}
 
 PASSES = [("staff_line", "barline_thin", "grace"),
@@ -643,6 +658,10 @@ class Page:
                 pass     # wavy extender: mask only
             elif g:
                 self._group((g, ctx.get(g)), GROUP_OBJ[g], box, ctx, owner=ctx.get(g))
+                if g == "dynam" and code and (g, ctx.get(g)) in self._group_obj:
+                    # what the dynamic says, from the glyphs it is drawn with
+                    o = self.objects[self._group_obj[(g, ctx.get(g))]]
+                    o.setdefault("glyphs", []).append(code)
             elif "syl" in chain or "verse" in chain:
                 mask = "text"     # lyric connectors
             else:
@@ -675,6 +694,8 @@ class Page:
                     o["name"] = T.NAMES[o["cls"]]
                 if any(not (c.startswith("E88") and c[3] in "0123456789") for c in o["digits"]):
                     o["ratio"] = True
+            if o["name"] == "dynamic" and o.get("glyphs"):
+                o["text"] = dynamic_text(o["glyphs"])
             if o["name"] == "ottava_8va" and o.get("digits"):
                 fif = any(c in ("E514", "E515", "E516", "E51D") for c in o["digits"])
                 o["fifteen"] = fif
@@ -1049,6 +1070,13 @@ def render_score(mei, rng, font=None, source=None, max_pages=3, check=True, opts
         svg = tk.renderToSVG(p)
         page = Page(svg, opts["font"], opts)
         page.parse(grace_ids)
+        for t in page.texts:
+            # a lyric syllable's place in its word (MEI wordpos: i, m, t)
+            if t.get("kind") == "syl" and t.get("owner"):
+                at = tk.getElementAttr(t["owner"]) or {}
+                wp = (_json.loads(at) if isinstance(at, str) else at).get("wordpos")
+                if wp:
+                    t["wordpos"] = wp
         sv = etree.tostring(page.root)
         gray, mask, tboxes = render_page_images(page, sv, fonts, serif)
         for i, t in enumerate(page.texts):
@@ -1132,7 +1160,7 @@ def build_gt(page, j, cut, layout, sd, sem, notes_by_id, rests_by_id, meas_by_id
             rec["split"] = True
         if o.get("staff") is not None and o["sys"] == j:
             rec["staff"] = o["staff"]
-        for k in ("keysig", "small", "change", "mrest", "ratio", "num", "fifteen", "digit"):
+        for k in ("keysig", "small", "change", "mrest", "ratio", "num", "fifteen", "digit", "text"):
             if o.get(k) is not None:
                 rec[k] = o[k]
         if o["name"].startswith("notehead_") and o["sys"] == j:
@@ -1153,6 +1181,8 @@ def build_gt(page, j, cut, layout, sd, sem, notes_by_id, rests_by_id, meas_by_id
         b, frac, _ = r
         rec = {"cls": T.CLASSES[t["name"]], "name": t["name"], "bbox": _rb(b),
                "c": [_r((b[0] + b[2]) / 2), _r((b[1] + b[3]) / 2)], "text": t["text"]}
+        if t.get("wordpos"):
+            rec["wordpos"] = t["wordpos"]
         if t["sys"] != j:
             rec["foreign"] = True
         if frac < 0.98:

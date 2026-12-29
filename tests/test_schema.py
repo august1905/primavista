@@ -103,3 +103,9 @@ def test_a_read_page_is_valid(xsd, tmp_path):
     out = tmp_path / "page.musicxml"
     assert cli.main([str(PAGE), "-o", str(out)]) == 0
     _valid(xsd, out)
+
+
+def test_texts_are_valid(xsd, tmp_path):
+    import test_text as TT
+    for k, res in enumerate(TT.text_systems()):
+        _valid(xsd, musicxml.write(res, str(tmp_path / f"t{k}.musicxml")))

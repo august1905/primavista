@@ -71,15 +71,184 @@ def spacing(dark):
     return S, lw
 
 
+# ---------------------------------------------------------------- outside the page
+def outside_page(dark, S):
+    """What a photo or scan shows around the page: dark areas thicker than
+    any notation (2.5 spaces each way, once a table's grain is closed up)
+    that reach the image's border (the table beside a photographed page, a
+    scanner's lid, a video's black bars), with the dark bands at least 0.8
+    spaces thick that run on from them (a scanner's edge). (Closing only
+    half a space: staff lines a space apart must not close into a block.)
+    A bool mask, grown by half a space, or None when there is none (most
+    pages)."""
+    h, w = dark.shape
+    k1 = max(3, int(round(0.5 * S)) | 1)       # (odd kernels: an even one shifts)
+    closed = cv2.morphologyEx(dark.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((k1, k1), np.uint8))
+    kt = max(3, int(round(0.8 * S)) | 1)
+    thick = cv2.morphologyEx(closed, cv2.MORPH_OPEN, np.ones((kt, kt), np.uint8))
+    k2 = max(5, int(round(2.5 * S)) | 1)
+    seed = cv2.morphologyEx(thick, cv2.MORPH_OPEN, np.ones((k2, k2), np.uint8))
+    if not seed.any():
+        return None
+    n, lab, st, _ = cv2.connectedComponentsWithStats(seed, connectivity=8)
+    keep = [i for i in range(1, n)
+            if (st[i, 0] == 0 or st[i, 1] == 0 or st[i, 0] + st[i, 2] >= w or st[i, 1] + st[i, 3] >= h)
+            and st[i, 4] >= (4 * S) ** 2]
+    if not keep:
+        return None
+    seeds = np.isin(lab, keep)
+    n, lab = cv2.connectedComponents(thick, connectivity=8)
+    labs = np.unique(lab[seeds & (thick > 0)])
+    m = np.isin(lab, labs[labs > 0])
+    m = cv2.dilate(m.astype(np.uint8), np.ones((k1, k1), np.uint8))
+    return m.astype(bool)
+
+
+def trim_at_walls(dark, staves):
+    """Staves whose measured ends ran on into a dark band beside them (a
+    scanner's edge, the table, a book's gutter: the lines touch it and seem
+    to go on) end where it starts. A wall: columns at least a space wide that
+    are ink over seven tenths (a table's grain) of the staff's height and
+    1.5 spaces above and below it; barlines, brackets and braces are
+    narrower, notes leave paper above or below. Staves without one are
+    returned as they are."""
+    h, w = dark.shape
+    out = []
+    for st in staves:
+        S = st["S"]
+        y0, y1 = int(max(0, st["top"] - 1.5 * S)), int(min(h, st["bot"] + 1.5 * S))
+        x0, x1 = int(max(0, st["x0"])), int(min(w, st["x1"]))
+        if y1 - y0 < 4 or x1 - x0 < 4:
+            out.append(st)
+            continue
+        col = dark[y0:y1, x0:x1].mean(0) >= 0.7
+        mid = (x1 - x0) // 2
+        lo, hi = st["x0"], st["x1"]
+        for p, q in _wall_runs(col, max(3, int(round(S)))):
+            if q <= mid:
+                lo = max(lo, x0 + q)
+            elif p >= mid:
+                hi = min(hi, x0 + p)
+        out.append(st if (lo, hi) == (st["x0"], st["x1"]) else dict(st, x0=lo, x1=hi))
+    return out
+
+
+def _wall_runs(mask, min_len):
+    d = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
+    return [(p, q) for p, q in zip(np.where(d == 1)[0], np.where(d == -1)[0]) if q - p >= min_len]
+
+
+# ---------------------------------------------------------------- washed-out ink
+WASHED = 0.6      # lines with less than this of the page's contrast: washed out
+WASHED_RUN = 3.0  # over at least this many spaces along the staff (a glare spot)
+MAX_GAIN = 8.0
+
+
+def line_contrast(g, st, step=None):
+    """How much ink a staff's lines carry along the staff: (xs, contrast)
+    every half space from x0 to x1, a line's darkness against its paper
+    summed across the line (so a thin line drawn grey between two rows, or
+    blurred, counts as much as a sharp one). The paper: the bright end (90th
+    percentile) of the rows midway between the lines within 2 spaces, which
+    notes and beams cross only in places; the lines: the median of the five
+    lines' usual ink there (their bare stretches, not what crosses them).
+    Also the darkest ink there (1st percentile of the staff's band), for
+    (xs, contrast, darkest)."""
+    S = st["S"]
+    h, w = g.shape
+    step = step or max(2, int(round(S / 2)))
+    x0, x1 = int(max(0, st["x0"])), int(min(w, st["x1"]))
+    if x1 - x0 < 4 * S or len(st["ys"]) < 2:
+        return np.zeros(0, int), np.zeros(0), np.zeros(0)
+    gf = g.astype(np.float32)
+    t, b = int(max(0, np.floor(st["top"] - S / 2))), int(min(h, np.ceil(st["bot"] + S / 2) + 1))
+    band = gf[t:b, x0:x1]
+    ys = [int(round(y)) for y in st["ys"]]
+    # (rows past the image's edge, a staff cut by it: its edge rows again)
+    gaps = gf[np.clip([int(round((a + b) / 2)) for a, b in zip(ys[:-1], ys[1:])], 0, h - 1), x0:x1]
+    dy = max(2, int(round(S / 6)))      # the lines' rows, give or take a slight tilt
+    lines = np.stack([gf[np.clip(np.arange(y - dy, y + dy + 1), 0, h - 1), x0:x1] for y in ys])   # (5, rows, x)
+    r = int(round(2 * S))
+    xs = np.arange(x0, x1, step)
+    out, dark = np.empty(len(xs)), np.empty(len(xs))
+    for i, x in enumerate(xs):
+        a, c = max(0, x - x0 - r), min(x1 - x0, x - x0 + r + 1)
+        paper = float(np.percentile(gaps[:, a:c], 90))
+        mass = (paper - lines[:, :, a:c]).sum(1)          # (5, x): each line's ink per column
+        out[i] = float(np.median(np.percentile(mass, 20, axis=1)))
+        dark[i] = float(np.percentile(band[:, a:c], 1))
+    return xs, out, dark
+
+
+def restore_ink(g, staves):
+    """Ink a glare spot washed out (a phone photo: ink and paper both pushed
+    towards white), back to black, on a whitened page (ink ~0, paper ~255).
+    The staff lines are the probe: they run under everything, so where they
+    carry less than WASHED of the page's usual line ink (but some: no line
+    at all is no glare) over at least WASHED_RUN spaces, and nothing there
+    is near black (binarized scans and sharp prints keep black ink, which
+    needs no help), the image is stretched away from white by the missing
+    factor: the larger of the lines' and the darkest ink's (at most
+    MAX_GAIN), smoothly over the staff's band and 5 spaces above and below.
+    A page without such a spot is returned as it is (the same array)."""
+    if not staves:
+        return g
+    rows = [line_contrast(g, st) for st in staves]
+    allc = np.concatenate([c for _, c, _ in rows])
+    if allc.size == 0:
+        return g
+    ref = float(np.percentile(allc, 90))
+    if ref <= 0:
+        return g
+    h, w = g.shape
+    G = None
+    for st, (xs, c, dk) in zip(staves, rows):
+        if len(xs) < 2:
+            continue
+        S = st["S"]
+        g_dark = 255.0 / np.maximum(255.0 - dk, 255.0 / MAX_GAIN)
+        weak = (c > 0.1 * ref) & (c < WASHED * ref) & (g_dark > 1.0 / WASHED)
+        keep = np.zeros_like(weak)
+        n = int(np.ceil(WASHED_RUN * S / (xs[1] - xs[0])))
+        i = 0
+        while i < len(weak):
+            j = i
+            while j < len(weak) and weak[j] == weak[i]:
+                j += 1
+            if weak[i] and j - i >= n:
+                keep[i:j] = True
+            i = j
+        if not keep.any():
+            continue
+        gain = np.where(keep, np.clip(np.maximum(ref / np.maximum(c, 1.0), g_dark), 1.0, MAX_GAIN), 1.0)
+        gx = np.interp(np.arange(w), xs, gain, left=1.0, right=1.0).astype(np.float32)
+        gx = cv2.GaussianBlur(gx[None], (0, 0), S)[0]
+        if G is None:
+            G = np.ones((h, w), np.float32)
+        y0, y1 = int(max(0, st["top"] - 5 * S)), int(min(h, st["bot"] + 5 * S))
+        G[y0:y1] = np.maximum(G[y0:y1], gx[None, :])
+    if G is None:
+        return g
+    S = float(np.median([st["S"] for st in staves]))
+    G = np.maximum(cv2.GaussianBlur(G, (0, 0), S), 1.0)
+    out = 255.0 - (255.0 - g.astype(np.float32)) * G
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 # ---------------------------------------------------------------- strips
-def _line_evidence(gray, S):
+def _line_evidence(gray, S, close=0.0):
     """0..1 per pixel: ink that belongs to a horizontal stroke at least ~2
     spaces long (grey-level opening, so faint and blurred lines count). A
     slight vertical blur first: a thin line on a bent or tilted page steps
-    from row to row, and each row alone is shorter than the opening."""
+    from row to row, and each row alone is shorter than the opening.
+    close: first bridge gaps up to this many spaces along each row (lines
+    that binarizing broke into dashes)."""
     ink = 255 - gray
     sig = max(0.8, 0.12 * S)
     ink = cv2.GaussianBlur(ink, (1, 2 * int(np.ceil(2.5 * sig)) + 1), sigmaX=0, sigmaY=sig)
+    if close:
+        Lc = max(3, int(round(close * S)))
+        ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (Lc, 1)))
     L = max(3, int(round(2.0 * S)))
     op = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (L, 1)))
     return op.astype(np.float32) / 255.0
@@ -312,19 +481,30 @@ def _fit_staff(xs, tops, sps, w, S):
 
 def _fit(xs, ys, w, S, max_deg=3):
     """Robust smooth curve y(x) through track samples: a polynomial of degree
-    up to 3 (fewer samples, lower degree), outliers dropped. Returns poly."""
+    up to 3 (fewer samples, lower degree), outliers dropped. Between samples
+    far apart (a track with a long gap) a curve of high degree can bulge
+    where nothing was seen: the degree is lowered until the curve keeps
+    within a space of the samples joined by straight segments. Returns poly."""
     xs, ys = np.asarray(xs, np.float64), np.asarray(ys, np.float64)
     deg = int(min(max_deg, max(0, len(xs) - 2), max(1, (xs.max() - xs.min()) // (8 * S))))
-    keep = np.ones(len(xs), bool)
-    p = np.polyfit(xs, ys, deg)
-    for _ in range(3):
-        r = np.abs(np.polyval(p, xs) - ys)
-        k2 = r < max(0.25 * S, 3 * np.median(r))
-        if k2.sum() < deg + 2 or (k2 == keep).all():
-            break
-        keep = k2
-        p = np.polyfit(xs[keep], ys[keep], deg)
-    return p
+    while True:
+        keep = np.ones(len(xs), bool)
+        p = np.polyfit(xs, ys, deg)
+        for _ in range(3):
+            r = np.abs(np.polyval(p, xs) - ys)
+            k2 = r < max(0.25 * S, 3 * np.median(r))
+            if k2.sum() < deg + 2 or (k2 == keep).all():
+                break
+            keep = k2
+            p = np.polyfit(xs[keep], ys[keep], deg)
+        if deg <= 1:
+            return p
+        o = np.argsort(xs[keep])
+        xk, yk = xs[keep][o], ys[keep][o]
+        grid = np.linspace(xk[0], xk[-1], 64)
+        if np.abs(np.polyval(p, grid) - np.interp(grid, xk, yk)).max() <= S:
+            return p
+        deg -= 1
 
 
 def _extent(dark, ev, polys, x_lo, x_hi, S):
@@ -333,7 +513,8 @@ def _extent(dark, ev, polys, x_lo, x_hi, S):
     three of its five lines have ink there (binarized, or a grey ridge for a
     faint line) and at most two of the four spaces between them do (a dark
     page border or footage is ink everywhere). Gaps are bridged: up to 3.5
-    spaces to the left (a clef, a key), 1.5 to the right."""
+    spaces to the left (a clef, a key), 1.5 to the right, but no run of
+    paper a space long."""
     h, w = dark.shape
     xs = np.arange(w)
     xc = np.clip(xs, x_lo - 2 * S, x_hi + 2 * S)
@@ -354,6 +535,12 @@ def _extent(dark, ev, polys, x_lo, x_hi, S):
         ym = np.clip(np.round(0.5 * (a + b)).astype(int), 0, h - 1)
         gaps += dark[ym, xs].astype(np.int32)
     good = (on >= 3) & (gaps <= 2)
+    # paper: no line and no space inked (or one of each, noise). A staff's
+    # lines never all stop for a space or more beside its own clef and key,
+    # so a gap is bridged only while it is not that long a run of paper:
+    # the shaded margin of a photographed page, its speckle passing for
+    # lines here and there, stays off the staff
+    blank = (on <= 1) & (gaps <= 1)
     lo, hi = int(max(0, np.floor(x_lo))), int(min(w - 1, np.ceil(x_hi)))
     inner = np.flatnonzero(good[lo:hi + 1])       # the strips reach past the staff's ends
     if len(inner) == 0:
@@ -361,12 +548,13 @@ def _extent(dark, ev, polys, x_lo, x_hi, S):
     lo, hi = lo + int(inner[0]), lo + int(inner[-1])
 
     def scan(x, step, max_gap):
-        last = x
+        last, run = x, 0
         while 0 <= x + step < w:
             x += step
+            run = run + 1 if blank[x] else 0
             if good[x]:
                 last = x
-            elif abs(x - last) > max_gap:
+            elif abs(x - last) > max_gap or run > S:
                 break
         return last
     return scan(lo, -1, 3.5 * S), scan(hi, 1, 1.5 * S) + 1
@@ -405,6 +593,26 @@ def _ink(dark, polys, x0, x1, S):
         hit.append(dark[y_ - 1, x_] | dark[y_, x_] | dark[y_ + 1, x_])
     hit = np.concatenate(hit)
     return float(hit.mean()) if hit.size else 0.0
+
+
+def _contrast(gray, polys, x0, x1, S):
+    """How dark the five lines are against the paper between them (grey
+    levels): the median over the lines' length of the paper half a space
+    away less the darkest pixel on the line."""
+    h, w = gray.shape
+    xs = np.arange(max(0, x0), min(w, x1), max(1, int(S // 2)))
+    d = int(round(S / 2))
+    out = []
+    for p in polys:
+        y = np.round(np.polyval(p, xs)).astype(int)
+        ok = (y - d >= 0) & (y + d < h)
+        x_, y_ = xs[ok], y[ok]
+        if not len(x_):
+            continue
+        line = np.minimum(np.minimum(gray[y_ - 1, x_], gray[y_, x_]), gray[y_ + 1, x_]).astype(np.float32)
+        paper = np.maximum(gray[y_ - d, x_], gray[y_ + d, x_]).astype(np.float32)
+        out.append(paper - line)
+    return float(np.median(np.concatenate(out))) if out else 0.0
 
 
 def _thin(dark, polys, x0, x1, lw, S):
@@ -492,20 +700,67 @@ def find_staves(gray, dark=None, S=None):
     tries = [x for x in (S, Sg) if x is not None]
     if len(tries) == 2 and abs(Sg - S) < 0.1 * S:
         tries = [S]
-    best = []
+    best, s_best = [], None
+
+    def key(found):     # staves found (pieces of one counting once), whole, wide
+        return rows(found, 2.5), -len(found), sum(t["x1"] - t["x0"] for t in found)
     for s_try in tries:
         found = _find(gray, dark, s_try, lw)
-        if (len(found), sum(t["x1"] - t["x0"] for t in found)) > \
-                (len(best), sum(t["x1"] - t["x0"] for t in best)):
-            best = found
+        if key(found) > key(best):
+            best, s_best = found, s_try
+    if best and min(t["ink"] for t in best) < BROKEN:
+        best = _rescue_broken(gray, dark, s_best, lw, best)
     return best
 
 
-def _find(gray, dark, S, lw):
+def rows(staves, tol=0.5):
+    """How many staves the tracks are: pieces side by side at one height
+    (their middles, or the next one starting where the line of an earlier
+    one would run, within tol spaces) count once. With tol 0.5 they are
+    one staff whose lines were lost between them (a smear or a stain on the
+    scan); with 2.5 also a piece locked one line off where a staff is
+    crowded (beams, ledger lines): staves side by side never overlap."""
+    seen = []
+    for t in sorted(staves, key=lambda t: t["x0"]):
+        x = t["span"][0]
+        if not any(t["x0"] >= u["x1"] - 2 * u["S"] and
+                   (abs(u["top"] - t["top"]) < tol * u["S"] or
+                    abs(np.polyval(u["polys"][0], np.clip(x, *u["span"])) - np.polyval(t["polys"][0], x))
+                    < tol * u["S"])
+                   for u in seen):
+            seen.append(t)
+    return len(seen)
+
+
+BROKEN = 0.8     # a staff with less of its lines inked: lines broken into dashes
+SHOW_THROUGH = 0.3   # lines inked less than this of a neighbour's, and
+PALE = 0.5           # paler than this: the back page's staves through thin paper
+
+
+def _rescue_broken(gray, dark, S, lw, found):
+    """Where binarizing (a 1-bit scan, a thin-lined print) broke staff lines
+    into dashes shorter than the line evidence's opening, some staves leave
+    no evidence. Look again with the gaps along each row bridged, and add the
+    staves found only so (with the page's spacing) where no staff is yet;
+    the first reading's staves stay as they are (bridging also joins dense
+    notes and beams into strokes, which can pull a found staff off)."""
+    s_ref = float(np.median([t["S"] for t in found]))
+    out = list(found)
+    for t in _find(gray, dark, S, lw, close=1.0):
+        if abs(t["S"] / s_ref - 1) > 0.15:
+            continue
+        if any(t["top"] < k["bot"] + 1.6 * t["S"] and k["top"] < t["bot"] + 1.6 * t["S"]
+               and min(t["x1"], k["x1"]) > max(t["x0"], k["x0"]) for k in out):
+            continue
+        out.append(t)
+    return sorted(out, key=lambda t: t["top"])
+
+
+def _find(gray, dark, S, lw, close=0.0):
     h, w = gray.shape
     if lw is None:
         lw = max(1, int(round(0.1 * S)))
-    ev = _line_evidence(gray, S)
+    ev = _line_evidence(gray, S, close)
     ws = max(8, int(round(4.0 * S)))
     step = max(4, ws // 2)
     P, xc = _strip_profiles(ev, ws, step)
@@ -549,18 +804,28 @@ def _find(gray, dark, S, lw):
                 "lw": int(lw), "x0": int(x0), "x1": int(x1), "polys": polys,
                 "lines": [(xs, ys5[:, k]) for k in range(5)], "span": (float(xs.min()), float(xs.max())),
                 "weight": weight, "thin": _thin(dark, polys, x0, x1, lw, s_med),
-                "ink": _ink(dark, polys, x0, x1, s_med), "track": t}
+                "ink": _ink(dark, polys, x0, x1, s_med),
+                "contrast": _contrast(gray, polys, x0, x1, s_med), "track": t}
     out = [st for st in map(staff, tracks) if st is not None]
-    # one staff in two pieces side by side (where _merge could not tell):
-    # the same height and spacing, no columns in common
+    # one staff in two pieces side by side (where _merge could not tell; a
+    # glare spot or a fold took the lines between): the same spacing, no
+    # columns in common, and the same height, give or take how much the
+    # page's lines rise or fall from one piece to the other (a curled or
+    # tilted page bends its staves alike: _drift)
     out.sort(key=lambda s: s["x0"])
+    s_page = float(np.median([s["S"] for s in out])) if out else S
     i = 0
     while i < len(out):
         a = out[i]
         for j in range(i + 1, len(out)):
             b = out[j]
-            if b["x0"] >= a["x1"] - 2 * a["S"] and abs(b["S"] / a["S"] - 1) < 0.1 \
-                    and abs(np.polyval(b["polys"][0], b["span"][0]) - np.polyval(a["polys"][0], a["span"][1])) < 0.5 * a["S"]:
+            xa, xb = a["span"][1], b["span"][0]
+            # (the same spacing: alike, or each near the page's, which pieces
+            # of a staff crowded with beams and ledger lines measure apart)
+            alike = abs(b["S"] / a["S"] - 1) < 0.1 or max(abs(x["S"] / s_page - 1) for x in (a, b)) < 0.1
+            if b["x0"] >= a["x1"] - 2 * a["S"] and alike \
+                    and abs(np.polyval(b["polys"][0], xb) - np.polyval(a["polys"][0], xa)
+                            - _drift(out, a, b, xa, xb)) < 0.5 * a["S"]:
                 ab = staff(sorted([x for x in a["track"] if x[0] < b["track"][0][0]] + b["track"], key=lambda x: x[0]))
                 if ab is not None:
                     out[i] = ab
@@ -576,13 +841,21 @@ def _find(gray, dark, S, lw):
         s_ref = float(np.median([s["S"] for s in out if s["x1"] - s["x0"] >= 0.6 * wide]))
         out = [s for s in out if s["x1"] - s["x0"] >= 0.6 * wide
                or (s["thin"] >= 0.35 and abs(s["S"] / s_ref - 1) <= 0.12)]
-    # a staff whose lines binarizing drops where it keeps the page's other
-    # staves: the back page's staves showing through thin paper (on a faint
-    # page binarizing drops every staff's lines, and all stay)
+    # a staff whose lines binarizing drops where it keeps the staves next to
+    # it, and far paler than theirs: the back page's staves showing through
+    # thin paper, between the page's own. (Next to it, not page-wide: on a
+    # faint page binarizing drops every staff's lines, and on a photo the
+    # lines fade from one end of the page to the other; those stay.)
     if out:
-        ink = np.array([s["ink"] for s in out])
-        ref = float(np.median(ink[ink >= 0.5 * ink.max()]))
-        out = [s for s, v in zip(out, ink) if v >= 0.3 * ref]   # real pages: 0.69 ref and up
+        out.sort(key=lambda s: s["top"])
+        keep = []
+        for i, s in enumerate(out):
+            near = [o for o in (_next_to(out, i, -1), _next_to(out, i, 1)) if o is not None]
+            if near and s["ink"] < SHOW_THROUGH * max(o["ink"] for o in near) \
+                    and s["contrast"] < PALE * max(o["contrast"] for o in near):
+                continue
+            keep.append(s)
+        out = keep
     # tracks that overlap or nearly touch (one staff found twice; a staff
     # found offset onto its ledger lines; a stack of ledger lines, which
     # continues the staff's own grid a space or two above or below it): the
@@ -597,6 +870,36 @@ def _find(gray, dark, S, lw):
         keep.append(s)
     keep.sort(key=lambda s: s["top"])
     return keep
+
+
+def _drift(staves, a, b, xa, xb):
+    """How far the page's lines rise or fall from column xa to column xb
+    beside staff pieces a and b: along the nearest other staff (within 30
+    spaces) whose lines run through both columns; 0 with none."""
+    ya = np.polyval(a["polys"][0], xa)
+    best = None
+    for o in staves:
+        if o is a or o is b or o["span"][0] > xa or o["span"][1] < xb:
+            continue
+        d = abs(float(np.polyval(o["polys"][0], xa)) - ya)
+        if d < 30 * a["S"] and (best is None or d < best[0]):
+            best = (d, o)
+    if best is None:
+        return 0.0
+    p = best[1]["polys"][0]
+    return float(np.polyval(p, xb) - np.polyval(p, xa))
+
+
+def _next_to(staves, i, step):
+    """The nearest staff above (step -1) or below (+1) staves[i] (sorted by
+    top) that shares some of its width, or None."""
+    s, j = staves[i], i + step
+    while 0 <= j < len(staves):
+        o = staves[j]
+        if min(o["x1"], s["x1"]) > max(o["x0"], s["x0"]):
+            return o
+        j += step
+    return None
 
 
 def bow(staff):

@@ -115,6 +115,7 @@ class Event:
     graces: list = field(default_factory=list)      # graces leading into this event
     # marks.py: what is printed on the event besides its notes
     marks: list = field(default_factory=list)       # [Mark] articulations, fermata, ornaments, ...
+    lyrics: list = field(default_factory=list)      # text.py: [(verse, syllabic, text, extend)]
     slurs: list = field(default_factory=list)       # [(type "start"|"stop", number, placement)]
 
     @property
@@ -129,13 +130,15 @@ class Mark:
     articulation (name: staccato, accent, tenuto, strong-accent,
     other-articulation, breath-mark, caesura) | fermata (name: upright,
     inverted) | ornament (name: trill-mark, other-ornament) | tremolo
-    (name: single, start, stop; value: strokes) | arpeggiate."""
+    (name: single, start, stop; value: strokes) | arpeggiate | technical
+    (name: fingering; value: its text)."""
     kind: str
     name: str = ""
     placement: str | None = None   # above | below
     value: int | None = None
     number: int | None = None      # arpeggiate across staves
     score: float = 1.0
+    note: object = None            # the one note of a chord it is for (a fingering), else None
 
 
 @dataclass
@@ -144,9 +147,10 @@ class Direction:
     or after it, in that event's voice) or, with no anchor, at the bar's
     start. kind: wedge (attrs type crescendo|diminuendo|stop, number) |
     pedal (type start|stop) | octave-shift (type up|down|stop, size,
-    number) | segno | coda | words (text) | dynamics (text: p, mf, sfz ...)
-    | harmony (a chord symbol; attrs root, alter, kind, text, bass,
-    bass_alter)."""
+    number) | segno | coda; text (text.py, written by textxml.py): words
+    (text; attrs font-style, sound) | dynamics (attrs value: p, mf, sfz ...)
+    | tempo (attrs text.parse_tempo) | harmony (a chord symbol; attrs
+    text.parse_chord)."""
     kind: str
     attrs: dict = field(default_factory=dict)
     staff: int = 1
@@ -222,3 +226,5 @@ class SystemResult:
     printed_key: bool = False
     printed_clefs: list = field(default_factory=list)
     log: list = field(default_factory=list)
+    texts: list = field(default_factory=list)       # text.py: the TextItems read
+    bar_numbers: list = field(default_factory=list)  # text.py: printed bar numbers vs the count

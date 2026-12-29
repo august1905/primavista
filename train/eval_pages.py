@@ -13,8 +13,11 @@ page's truth with train/scoring.py (note F1 = pitch + onset, as
 train/eval_notes.py; bars aligned over the whole page). Also counted: systems
 found, systems whose staff count is right, staves found.
 --geometry: only the page step (pages.prepare_page): systems and staves
-found against the truth, and how straight the staff lines of each system
-crop are (worst line's bow, in staff spaces). Seconds per page, not minutes.
+found against the truth, how straight the staff lines of each system crop
+are (worst line's bow, in staff spaces), and systems cut short: narrower, in
+staff spaces, than 0.9 of the same system on the clean image of the page
+(its staves' ends misread, so the crop leaves out bars). Seconds per page,
+not minutes.
 
 --real: the page step on real images (evaluation only; never trained on):
   polish             112 piano pages: every system should have the score's
@@ -65,26 +68,21 @@ def page_truth(rec, kind):
 
 
 def bow(crop):
-    """How far the staff lines of a system crop are from straight, in staff
-    spaces: the worst line's peak-to-peak height after removing its tilt,
-    from the staff tracks primavista.geometry finds (None: no staff)."""
-    import numpy as np
+    """How far the staff lines of a system crop are from straight and level,
+    in staff spaces: the worst staff's peak-to-peak line height over its
+    extent, from the smooth curves primavista.geometry fits to its lines
+    (None: no staff). A deskewed, dewarped crop gives ~0. A track whose
+    lines run past the crop's top or bottom (ledger lines and chords below
+    the last staff taken for one) is no staff of the system."""
     from primavista import geometry
-    tr = geometry.find_staves(crop)
-    worst = None
-    for st in tr:
-        for xs, ys in st["lines"]:
-            if len(xs) < 3:
-                continue
-            p = np.polyfit(xs, ys, 1)
-            r = ys - np.polyval(p, xs)
-            v = float((r.max() - r.min()) / st["S"])
-            worst = v if worst is None else max(worst, v)
-    return worst
+    h = crop.shape[0]
+    tr = [t for t in geometry.find_staves(crop) if t["top"] >= 0 and t["bot"] <= h - 1]
+    return max(geometry.bow(st) for st in tr) if tr else None
 
 
 def geometry_job(job):
     stem, kind = job
+    import numpy as np
     from primavista import pages
     with open(stem + ".json", encoding="utf-8") as f:
         rec = json.load(f)
@@ -95,12 +93,15 @@ def geometry_job(job):
         src = next(pages.iter_pages([path]))
         page = pages.prepare_page(src, None)
         sizes = [len(s) for s in page.systems]
+        widths = [(max(s["x1"] for s in sy) - min(s["x0"] for s in sy)) / float(np.mean([s["S"] for s in sy]))
+                  for sy in page.systems]
         crops = page.crops()
         bows = [bow(c) for c in crops]
         err = ""
     except Exception as e:  # noqa: BLE001
-        sizes, bows, err = [], [], f"{type(e).__name__}: {e}"
+        sizes, widths, bows, err = [], [], [], f"{type(e).__name__}: {e}"
     return {"id": rec["id"], "kind": kind, "truth": sizes_truth, "found": sizes, "bows": bows,
+            "widths": [round(x, 2) for x in widths],
             "seconds": round(time.perf_counter() - t0, 2), "error": err}
 
 
@@ -157,9 +158,18 @@ def bench_report(rows, full):
     by = defaultdict(list)
     for r in rows:
         by[r["kind"]].append(r)
+    clean = {r["id"]: r.get("widths") for r in by.get("clean", [])}
+
+    def cut(r):
+        # systems narrower (in spaces) than 0.9 of the clean image's same system
+        ref, got = clean.get(r["id"]), r.get("widths")
+        if not ref or not got or len(ref) != len(got):
+            return 0
+        return sum(1 for a, b in zip(ref, got) if b < 0.9 * a)
     lines = []
     head = f"{'kind':6} {'pages':>5} {'systems ok':>11} {'staves':>11} {'pages exact':>11}"
-    head += f" {'note F1':>8} {'exact bars':>10} {'failed':>6}" if full else f" {'bow>0.3':>8} {'bow p90':>8}"
+    head += (f" {'note F1':>8} {'exact bars':>10} {'failed':>6}" if full
+             else f" {'bow>0.3':>8} {'bow p90':>8} {'cut':>5}")
     head += f" {'s/page':>6}"
     lines.append(head)
     for kind in list(KINDS) + ["all"]:
@@ -176,7 +186,8 @@ def bench_report(rows, full):
                      f"{sum(1 for r in rs if r['error'] or r['counts'].get('read_failed')):6d}")
         else:
             b = [x for r in rs for x in r["bows"] if x is not None]
-            line += (f" {sum(1 for x in b if x > 0.3):8d} {float(np.percentile(b, 90)) if b else 0:8.3f}")
+            line += (f" {sum(1 for x in b if x > 0.3):8d} {float(np.percentile(b, 90)) if b else 0:8.3f}"
+                     f" {sum(cut(r) for r in rs):5d}")
         line += f" {sum(r['seconds'] for r in rs) / len(rs):6.1f}"
         lines.append(line)
     return "\n".join(lines)

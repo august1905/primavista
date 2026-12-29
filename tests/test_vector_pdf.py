@@ -416,9 +416,11 @@ def test_text_items_handed_over():
     pv, res, doc = _read_fixture()
     items = vectext.text_items(pv.systems[0])
     got = {(t.kind, t.content, t.staff) for t in items}
-    assert {("dynamics", "f", 1), ("words", "dolce", 1), ("harmony", "Bbm7/F", 1), ("ending", "1", 1)} <= got
+    assert {("dynamic", "f", 1), ("text_other", "dolce", 1), ("chord_symbol", "Bbm7/F", 1),
+            ("ending_number", "1", 1)} <= got
     assert all(t.confidence == 1.0 and len(t.box) == 4 for t in items)
-    f = next(t for t in items if t.kind == "dynamics")
+    assert next(t for t in items if t.text == "dolce").attrs.get("font-style") == "italic"
+    f = next(t for t in items if t.kind == "dynamic")
     assert 0 <= f.box[0] < f.box[2] and f.box[1] > 0         # under the treble, in the crop's pixels
 
 
@@ -433,27 +435,30 @@ def test_volta_number_in_the_music_font(names_):
 
 
 def test_chord_symbols_parsed():
-    from primavista.vectext import parse_chord
+    from primavista.text import parse_chord
     assert parse_chord("F#m7b5")["kind"] == "half-diminished"
     assert parse_chord("Gadd9")["kind"] == "major"
-    assert parse_chord("C")["kind"] == "major" and parse_chord("C")["alter"] == 0
+    assert parse_chord("C")["kind"] == "major" and parse_chord("C")["root"] == ("C", 0)
     assert parse_chord("Hello") is None
 
 
 def test_multi_bar_rest_is_written_out():
-    """A multi-bar rest's count (digits over the H-bar) becomes that many bars."""
+    """A multi-bar rest's count (digits over the H-bar) becomes that many
+    bars, the repeat that ends it on the last."""
     from fractions import Fraction as F
-    from primavista import vectext
+    from primavista import musicxml
     from primavista.model import Event, Measure, SystemResult
-    m = Measure(x0=0.0, x1=100.0, length=F(4), nominal=F(4), cur_time=(4, 4))
-    m.events.append(Event(kind="rest", staff=1, voice=1, onset=F(0), dur=F(4), x=50.0))
+    m = Measure(x0=0.0, x1=100.0, length=F(4), nominal=F(4), cur_time=(4, 4), rep_end=True)
+    m.events.append(Event(kind="rest", staff=1, voice=1, onset=F(0), dur=F(4), x=50.0, measure_rest=True))
+    m.multi_rest = 5
     after = Measure(x0=100.0, x1=200.0, length=F(4), nominal=F(4))
     res = SystemResult(measures=[m, after], n_staves=1)
-    vectext._expand_multi(res, m, 5)
-    assert len(res.measures) == 6
-    assert res.measures[0].multi_rest == 5
-    assert all(len(x.events) == 1 and x.events[0].measure_rest for x in res.measures[:5])
-    assert res.measures[5] is after
+    out = musicxml._with_rest_bars(res)
+    assert len(out) == 6 and out[5] is after
+    assert all(len(x.events) == 1 and x.events[0].measure_rest for x in out[:5])
+    assert [x.rep_end for x in out[:5]] == [False] * 4 + [True]
+    ms = musicxml.build(res).findall(".//measure")
+    assert len(ms) == 6 and ms[0].findtext("attributes/measure-style/multiple-rest") == "5"
 
 
 def _system_xml(path, measures, first=True):

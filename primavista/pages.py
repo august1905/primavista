@@ -282,6 +282,7 @@ def prepare_page(src, n_staves=None):
     if angle:
         g = rotate(g, angle)
         dark = staves_.binarize(g)
+    g, dark, outside = clear_outside(g, dark)
     staves, systems = find_staves(g, n_staves)
     warp = staves_.Dewarp(dark)        # page curl / wavy lines (photos of a book)
     if warp.maps is not None:
@@ -293,6 +294,10 @@ def prepare_page(src, n_staves=None):
     else:
         warp = None
     staves, warp = track_staves(g, dark, staves, warp)
+    if staves:
+        from . import geometry
+        staves = geometry.trim_at_walls(dark if warp is None else staves_.binarize(_warp_like(g, warp, g.shape)),
+                                        staves)
     S = _interline(staves)            # at detection resolution
     if src.render is not None:        # PDF: render again at the resolution that gives 20 px
         dpi = src.dpi * staves_.CANON_S / S if S else FALLBACK_DPI
@@ -311,12 +316,35 @@ def prepare_page(src, n_staves=None):
         big = _warp_like(big, warp, g.shape)
     fx, fy = big.shape[1] / g.shape[1], big.shape[0] / g.shape[0]
     staves = [_scale_staff(s, fx, fy) for s in staves]
+    if outside is not None:
+        big = clear_outside(big, staves_.binarize(big), S * fy if S else staves_.CANON_S)[0]
     norm = whiten(big)
+    if staves:
+        from . import geometry
+        norm = geometry.restore_ink(norm, staves)     # ink a glare spot washed out
     systems, links = staves_.link_systems(staves_.binarize(norm), staves, n_staves) if staves else ([], [])
     boxes = system_boxes(systems, norm.shape)
     page = Page(norm, systems, boxes, staves, interline, angle, scale)
     page.links = links
     return page
+
+
+# ---------------------------------------------------------------- around the page
+def clear_outside(g, dark, S=None):
+    """Paper where a photo or scan shows what lies around the page (the
+    table, a scanner's lid, black bars: geometry.outside_page), so staves
+    don't run on into it and nothing there passes for a system's joint, nor
+    darkens the page's levels. Returns (g, dark, mask or None); a page
+    without any is returned as it is."""
+    from . import geometry
+    if S is None:
+        S = geometry.spacing(dark)[0]
+    m = geometry.outside_page(dark, S) if S else None
+    if m is None:
+        return g, dark, None
+    g = g.copy()
+    g[m] = 255
+    return g, dark & ~m, m
 
 
 # ---------------------------------------------------------------- staff tracks
@@ -342,15 +370,62 @@ def track_staves(g, dark, staves, warp):
         return staves, warp
     s_t = float(np.median([t["S"] for t in tracks]))
 
+    m1 = warp.maps[1] if warp is not None else None
+
+    def gaps(o):
+        # how far each track's top lies from staff o's. The first reading
+        # was made on the page the dewarp straightened (if it took one), the
+        # tracks on the page itself: on a curled page a staff's top there
+        # and here can lie spaces apart, so then compare where its top line
+        # lies on the page itself, at its middle
+        if m1 is None:
+            return [abs(o["top"] - t["top"]) for t in tracks]
+        h, w = m1.shape
+        xm = int(np.clip(round(0.5 * (o["x0"] + o["x1"])), 0, w - 1))
+        yr = float(m1[int(np.clip(round(o["top"]), 0, h - 1)), xm])
+        return [abs(yr - float(np.polyval(t["polys"][0], np.clip(xm, *t["span"])))) for t in tracks]
+
+    def match(o):
+        return next((t for t, d in zip(tracks, gaps(o)) if d < s_t and abs(o["S"] / t["S"] - 1) < 0.2), None)
+
     def seen(o):
-        return any(abs(o["top"] - t["top"]) < s_t and abs(o["S"] / t["S"] - 1) < 0.2 for t in tracks)
+        return match(o) is not None
+
+    def wider(sts):
+        # a staff's ends: the first reading measures them along rows, so it
+        # stops early where the lines bend or tilt away from their row or
+        # where binarizing broke them; the tracks follow the lines on (by
+        # more than 2 spaces: then their ends win)
+        out = []
+        for o in sts:
+            t = match(o)
+            if t is not None and t["x0"] < o["x0"] - 2 * s_t:
+                o = dict(o, x0=t["x0"])
+            if t is not None and t["x1"] > o["x1"] + 2 * s_t:
+                o = dict(o, x1=t["x1"])
+            out.append(o)
+        return out
     missed = [o for o in staves if not seen(o)]
-    if any(abs(o["S"] / s_t - 1) <= 0.2 for o in missed) and len(tracks) <= len(staves):
-        return staves, warp
-    bent = max(geometry.bow(t) for t in tracks)
-    new = len(tracks) > len(staves) - len(missed) or missed
-    if not (new or (warp is None and bent > BOW_MAX)):
-        return staves, warp
+    # a staff only the first reading saw, at the page's spacing, keeps the
+    # first reading: a faint staff the tracks lost, or a whole staff beside
+    # which a track went astray along its beams. Only a short piece of a
+    # staff next to a track does not: that is lines read a line or two off
+    # (a curled photo), and the tracks win
+    wide = max((o["x1"] - o["x0"] for o in staves), default=0)
+    lost = [o for o in missed if abs(o["S"] / s_t - 1) <= 0.2
+            and (min(gaps(o)) > 4 * s_t or o["x1"] - o["x0"] >= 0.6 * wide)]
+    if lost and len(tracks) <= len(staves):
+        return wider(staves), warp
+    bows = [geometry.bow(t) for t in tracks]
+    bent = max(bows)
+    new = _rows(tracks, s_t) > len(staves) - len(missed) or missed
+    # the page-wide dewarp (one shift per column) can't level staves that
+    # bend or lean each their own way (a photographed curl): when most
+    # tracks bow, they straighten the page instead (one track bowing on a
+    # flat page is more likely a track gone astray along a beam)
+    curled = bent > BOW_MAX and (warp is None or float(np.median(bows)) > BOW_MAX)
+    if not (new or curled):
+        return wider(staves), warp
     keys = ("ys", "top", "bot", "S", "lw", "x0", "x1")
     flat = [{k: t[k] for k in keys} for t in tracks]   # where the warp puts their lines
     if bent > BOW_MAX:
@@ -358,24 +433,69 @@ def track_staves(g, dark, staves, warp):
     return flat, None
 
 
+def _rows(tracks, S):
+    """How many staves the tracks are (geometry.rows: pieces side by side
+    at one height, within half a space, count once)."""
+    from . import geometry
+    return geometry.rows(tracks, 0.5)
+
+
 def system_boxes(systems, shape):
     """Crop rectangle of each system: the margins the video chunks have (8.5
-    spaces above, 6.5 below), never past half way to the next system."""
+    spaces above, 6.5 below), never past half way to the next system.
+    Systems too small for a crop get none."""
+    return [b for b in (_system_box(systems, j, shape) for j in range(len(systems))) if b is not None]
+
+
+def _system_box(systems, j, shape):
     h, w = shape
-    out = []
-    for j, sy in enumerate(systems):
-        S = float(np.mean([s["S"] for s in sy]))
-        top, bot = sy[0]["top"], sy[-1]["bot"]
-        up = top - staves_.MARGIN_TOP * S
-        if j:
-            up = max(up, (systems[j - 1][-1]["bot"] + top) / 2)
-        lo = bot + staves_.MARGIN_BOT * S
-        if j + 1 < len(systems):
-            lo = min(lo, (bot + systems[j + 1][0]["top"]) / 2)
-        x0 = min(s["x0"] for s in sy) - 3.0 * S   # the brace / bracket left of the staves
-        x1 = max(s["x1"] for s in sy) + 1.0 * S
-        y0, y1 = int(max(0, np.floor(up))), int(min(h, np.ceil(lo)))
-        x0, x1 = int(max(0, np.floor(x0))), int(min(w, np.ceil(x1)))
-        if y1 - y0 > 4 * S and x1 - x0 > 10 * S:
-            out.append((y0, y1, x0, x1))
-    return out
+    sy = systems[j]
+    S = float(np.mean([s["S"] for s in sy]))
+    top, bot = sy[0]["top"], sy[-1]["bot"]
+    up = top - staves_.MARGIN_TOP * S
+    if j:
+        up = max(up, (systems[j - 1][-1]["bot"] + top) / 2)
+    lo = bot + staves_.MARGIN_BOT * S
+    if j + 1 < len(systems):
+        lo = min(lo, (bot + systems[j + 1][0]["top"]) / 2)
+    x0 = min(s["x0"] for s in sy) - 3.0 * S   # the brace / bracket left of the staves
+    x1 = max(s["x1"] for s in sy) + 1.0 * S
+    y0, y1 = int(max(0, np.floor(up))), int(min(h, np.ceil(lo)))
+    x0, x1 = int(max(0, np.floor(x0))), int(min(w, np.ceil(x1)))
+    if y1 - y0 > 4 * S and x1 - x0 > 10 * S:
+        return y0, y1, x0, x1
+    return None
+
+
+def central_system(page, n_staves=None):
+    """For an image cut for one system (as benchmarks and the video reader
+    give them): (crop, staves) of the system nearest the image's middle, or
+    None when no system was found. n_staves: the staves the image was cut
+    for (2: a piano system). A system of more, such as a voice staff above
+    the piano that the image caught too and that the system's start barline
+    joins to it, gives instead its n_staves staves in a row that make one
+    part (staves.one_part: barlines through the gaps between them, not just
+    the start barline) nearest the middle. (On a page the voice is part of
+    the system; the image was cut for the piano.)"""
+    systems = page.systems
+    boxes = [(j, _system_box(systems, j, page.img.shape)) for j in range(len(systems))]
+    boxes = [(j, b) for j, b in boxes if b is not None]
+    if not boxes:
+        return None
+    cy = page.img.shape[0] / 2
+    j, (y0, y1, x0, x1) = min(boxes, key=lambda jb: abs((jb[1][0] + jb[1][1]) / 2 - cy))
+    sy = systems[j]
+    if n_staves and len(sy) > n_staves:
+        dark = staves_.binarize(page.img)
+        rows = (min(s["top"] for s in page.staves), max(s["bot"] for s in page.staves))
+        joined = [staves_.one_part(dark, a, b, rows) for a, b in zip(sy, sy[1:])]
+        runs = [i for i in range(len(sy) - n_staves + 1) if all(joined[i:i + n_staves - 1])]
+        if runs:
+            i = min(runs, key=lambda i: abs((sy[i]["top"] + sy[i + n_staves - 1]["bot"]) / 2 - cy))
+            split = systems[:j] + [[s] for s in sy[:i]] + [sy[i:i + n_staves]] + \
+                [[s] for s in sy[i + n_staves:]] + systems[j + 1:]
+            k = j + i
+            box = _system_box(split, k, page.img.shape)
+            if box is not None:
+                (y0, y1, x0, x1), sy = box, split[k]
+    return page.img[y0:y1, x0:x1], sy

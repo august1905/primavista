@@ -11,7 +11,8 @@ import math
 import xml.etree.ElementTree as ET
 from fractions import Fraction as F
 
-from .model import TYPE_DUR
+from . import textxml
+from .model import TYPE_DUR, Event, Measure
 
 CLEF_SIGNS = {"G": ("G", 2), "F": ("F", 4), "C": ("C", 3)}
 
@@ -123,7 +124,11 @@ def _write_event(m_el, e, D, x0, il, voice, chord_written=None):
             nots.append(("tied", n))
         if e.tuplet and e.tuplet_pos and k == 0:
             nots.append(("tuplet", None))
-        marks = [mk for mk in (getattr(e, "marks", None) or []) if k == 0 or mk.kind == "arpeggiate"]
+        # marks of the event on its first note; an arpeggio on all; a mark
+        # for one note of a chord (a fingering) on that note
+        marks = [mk for mk in (getattr(e, "marks", None) or [])
+                 if mk.kind == "arpeggiate" or (getattr(mk, "note", None) is n if getattr(mk, "note", None) is not None
+                                                else k == 0)]
         slurs = (getattr(e, "slurs", None) or []) if k == 0 else []
         if nots or marks or slurs:
             ns = _el(ne, "notations")
@@ -139,6 +144,8 @@ def _write_event(m_el, e, D, x0, il, voice, chord_written=None):
             for end, num, place in sorted(slurs, key=lambda s: s[0] != "stop"):
                 _el(ns, "slur", type=end, number=num, **({"placement": place} if place else {}))
             _write_marks(ns, marks)
+        if k == 0:
+            textxml.write_lyrics(ne, e)
 
 
 def _write_marks(ns, marks):
@@ -160,6 +167,7 @@ def _write_marks(ns, marks):
             if mk.name == "strong-accent":
                 pl["type"] = "up"
             _el(a, mk.name, **pl)
+    textxml.write_technical(ns, marks)
     for mk in marks:
         if mk.kind == "fermata":
             _el(ns, "fermata", type=mk.name)
@@ -174,50 +182,15 @@ def _anchor_key(e):
     return id(g) if g is not None else id(e)
 
 
-# dynamics and chord symbols from a PDF's text (vectext): a stand-in until
-# the text module writes every text item (vectext.text_items hands them over)
-_DYNAMIC_MARKS = {"p", "pp", "ppp", "pppp", "ppppp", "pppppp", "f", "ff", "fff", "ffff", "fffff", "ffffff", "mp",
-                  "mf", "sf", "sfp", "sfpp", "fp", "rf", "rfz", "sfz", "sffz", "fz", "n", "pf", "sfzp"}
-
-
-def _write_harmony(m_el, d):
-    """A chord symbol (Direction kind harmony, attrs from
-    vectext.parse_chord) as <harmony>."""
-    a = d.attrs or {}
-    he = _el(m_el, "harmony", **({"placement": d.placement} if d.placement else {}))
-    r = _el(he, "root")
-    _el(r, "root-step", a["root"])
-    if a.get("alter"):
-        _el(r, "root-alter", a["alter"])
-    k = _el(he, "kind", a.get("kind") or "major")
-    if a.get("text") is not None:
-        k.set("text", a["text"])
-    if a.get("bass"):
-        b = _el(he, "bass")
-        _el(b, "bass-step", a["bass"])
-        if a.get("bass_alter"):
-            _el(b, "bass-alter", a["bass_alter"])
-    _el(he, "staff", d.staff or 1)
-    return he
-
-
-def _write_direction(m_el, d, voice=None):
-    """A model.Direction as <direction> (<harmony> for a chord symbol)."""
-    if d.kind == "harmony":
-        return _write_harmony(m_el, d)
+def _write_direction(m_el, d, voice=None, div=None):
+    """A model.Direction as <direction> (text kinds: textxml.py; div: the
+    measure's divisions, for an offset)."""
+    if d.kind in textxml.KINDS:
+        return textxml.write_direction(m_el, d, voice, div)
     de = _el(m_el, "direction", **({"placement": d.placement} if d.placement else {}))
     dt = _el(de, "direction-type")
     attrs = {k: v for k, v in (d.attrs or {}).items() if v is not None}
-    if d.kind == "words":
-        _el(dt, "words", d.text or "", **attrs)
-    elif d.kind == "dynamics":
-        dy = _el(dt, "dynamics", **attrs)
-        if d.text in _DYNAMIC_MARKS:
-            _el(dy, d.text)
-        else:
-            _el(dy, "other-dynamics", d.text or "")
-    else:
-        _el(dt, d.kind, **attrs)
+    _el(dt, d.kind, **attrs)
     if voice is not None:
         _el(de, "voice", voice)
     _el(de, "staff", d.staff or 1)
@@ -250,7 +223,7 @@ def build(res, title=None, software="primavista"):
     part = _el(root, "part", id="P1")
     clefs_now = list(res.clefs)
     tie_split = _tie_splits(res)
-    for mi, m in enumerate(res.measures):
+    for mi, m in enumerate(_with_rest_bars(res)):
         attrs_m = {"number": mi + (0 if res.measures[0].pickup else 1)}
         if m.pickup:
             attrs_m["implicit"] = "yes"
@@ -330,7 +303,7 @@ def build(res, title=None, software="primavista"):
         for d in getattr(m, "directions", None) or []:
             k = _anchor_key(d.anchor) if d.anchor is not None else None
             if k is None or k not in written:
-                _write_direction(m_el, d)
+                _write_direction(m_el, d, div=D)
             else:
                 (after if d.where == "after" else before).setdefault(k, []).append(d)
         pos = 0
@@ -354,7 +327,7 @@ def build(res, title=None, software="primavista"):
                 for d in before.get(_anchor_key(e), []):
                     if id(d) not in done:
                         done.add(id(d))
-                        _write_direction(m_el, d, v)
+                        _write_direction(m_el, d, v, D)
                 for g in e.graces:
                     _write_event(m_el, g, D, x0, il, v)
                 _write_event(m_el, e, D, x0, il, v)
@@ -362,7 +335,7 @@ def build(res, title=None, software="primavista"):
                 for d in after.get(_anchor_key(e), []):
                     if id(d) not in done:
                         done.add(id(d))
-                        _write_direction(m_el, d, v)
+                        _write_direction(m_el, d, v, D)
         if mid_clefs:   # a clef after the last note of its staff (courtesy, before the barline)
             for (s, x, c) in mid_clefs:
                 a = _el(m_el, "attributes")
@@ -381,6 +354,36 @@ def build(res, title=None, software="primavista"):
             if m.rep_end:
                 _el(bl, "repeat", direction="backward")
     return root
+
+
+def _with_rest_bars(res):
+    """The measures to write: a multi-bar rest of n bars (Measure.multi_rest)
+    is n bars of rest, the first showing it as one (<multiple-rest>); the
+    barline that ends it (a repeat, a volta's end) ends the last."""
+    out = []
+    for m in res.measures:
+        n = getattr(m, "multi_rest", None) or 0
+        if n < 2:
+            out.append(m)
+            continue
+        first = copy.copy(m)
+        first.right_bar, first.rep_end = "regular", False
+        if m.ending is not None:
+            first.ending = (m.ending[0], m.ending[1], None)
+        out.append(first)
+        for k in range(1, n):
+            r = Measure(x0=m.x0, x1=m.x1, length=m.length, nominal=m.nominal, cur_time=m.cur_time, conf=m.conf,
+                        status=m.status)
+            for e in m.events:
+                if e.kind == "rest":
+                    r.events.append(Event(kind="rest", staff=e.staff, measure_rest=True, voice=e.voice,
+                                          onset=e.onset, dur=e.dur, x=e.x, x_left=e.x_left, y=e.y))
+            if m.ending is not None:
+                r.ending = (m.ending[0], False, m.ending[2] if k == n - 1 else None)
+            if k == n - 1:
+                r.right_bar, r.rep_end = m.right_bar, m.rep_end
+            out.append(r)
+    return out
 
 
 def _tie_splits(res):

@@ -11,7 +11,8 @@ kinds:
   clean  born-digital page exported at another resolution (staff space 13-26 px)
   scan   flatbed scan: small skew, paper tone, bleed-through of the back page,
          ink spread or thinning, speckle, a darker band and bent lines near the
-         spine of a book, 150-400 dpi, sometimes binarized, sometimes JPEG
+         spine of a book, 150-400 dpi, sometimes binarized (keeping the staff
+         lines), sometimes JPEG
   photo  phone photo of a page lying flat: camera tilt (perspective), slight
          rotation, a mild bend, defocus varying over the page, uneven light, a
          shadow, sometimes a glare spot, the table around the page, noise, JPEG
@@ -223,9 +224,19 @@ def _ink_variation(cov, rng):
     return cov
 
 
+def _staff_line_mask(page):
+    """The page's staff lines: thin (< 3 px) horizontal ink runs 3 spaces long
+    or longer on the clean raster (20 px per space), as 0/1 float32."""
+    ink = (page < 128).astype(np.uint8)
+    long_ = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, 61), np.uint8))
+    thick = cv2.morphologyEx(long_, cv2.MORPH_OPEN, np.ones((3, 1), np.uint8))
+    return ((long_ > 0) & (thick == 0)).astype(np.float32)
+
+
 def scan(page, rng, systems=None):
     info = {}
     cov = _ink_variation(_coverage(page), rng)
+    lines = _staff_line_mask(page)      # where the staff lines go, for the binarized look
     H0, W0 = cov.shape
     # bleed-through of the back page (mirrored, blurred, faint)
     if rng.random() < 0.5:
@@ -248,6 +259,7 @@ def scan(page, rng, systems=None):
         dy = amp * k[None, :] * (0.4 + (yy[:, None] / H0 - 0.5))
         gx, gy = np.meshgrid(xx, yy)
         cov = cv2.remap(cov, gx, gy - dy.astype(np.float32), cv2.INTER_LINEAR, borderValue=0)
+        lines = cv2.remap(lines, gx, gy - dy.astype(np.float32), cv2.INTER_LINEAR, borderValue=0)
         dark_edge = (side, wid)
         info["spine"] = {"side": side, "bend_px": round(float(amp), 1)}
     # paper, light, ink tone
@@ -278,6 +290,14 @@ def scan(page, rng, systems=None):
     small = small + rng.normal(0, rng.uniform(0.5, 4), small.shape).astype(np.float32)
     if rng.random() < 0.25:     # binarized (photocopy / fax look)
         t = rng.uniform(130, 200)
+        # a photocopy keeps the staff lines: thin light lines at a low
+        # resolution would otherwise fall under any threshold and leave a
+        # page whose pitches the picture no longer gives. The threshold sits
+        # above the grey of most of the page's own staff-line centres.
+        ls = cv2.warpAffine(_resize(lines, f), M, (ww, hh), flags=cv2.INTER_LINEAR, borderValue=0)
+        centre = (ls > 0.25) & (ls >= cv2.dilate(ls, np.ones((3, 1), np.uint8)))
+        if centre.any():
+            t = max(t, min(float(np.percentile(small[centre], 80)) + 8.0, 215.0))
         small = np.where(small < t, rng.uniform(0, 40), 255.0).astype(np.float32)
         info["binarized"] = round(t)
     elif rng.random() < 0.5:

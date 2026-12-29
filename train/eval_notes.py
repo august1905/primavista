@@ -12,7 +12,9 @@ The bench folder is --bench, else $PRIMAVISTA_BENCH, else <data>/bench (bench
 v1). Other benches made by make_eval.py (bench_v2, ablation, rareval) have the
 same layout: NNNN.png (degraded), NNNN.json (truth, with "degradation").
 --model reads with another network file (default: the shipped one). --keep DIR keeps
-every line's MusicXML as DIR/NNNN.musicxml (for train/eval_marks.py --xml DIR)."""
+every line's MusicXML as DIR/NNNN.musicxml (for train/eval_marks.py --xml DIR) and
+the texts it read as DIR/NNNN.texts.json (train/eval_text.py bench DIR).
+--threads defaults to $PRIMAVISTA_THREADS, else 3."""
 import argparse
 import json
 import os
@@ -82,6 +84,8 @@ def one(job):
             if keep:
                 import shutil
                 shutil.copyfile(xml, os.path.join(keep, os.path.basename(stem) + ".musicxml"))
+                with open(os.path.join(keep, os.path.basename(stem) + ".texts.json"), "w", encoding="utf-8") as f:
+                    json.dump(reader.report(res)["texts"], f, ensure_ascii=False)
     except Exception as e:  # noqa: BLE001 - a failed read scores zero
         err = f"{type(e).__name__}: {e}"
     cpu, wall = time.process_time() - cpu0, time.perf_counter() - wall0
@@ -132,7 +136,8 @@ def table(got):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--workers", type=int, default=3)
-    ap.add_argument("--threads", type=int, default=3, help="torch threads per worker")
+    ap.add_argument("--threads", type=int, default=int(os.environ.get("PRIMAVISTA_THREADS") or 3),
+                    help="torch threads per worker")
     ap.add_argument("--context", action="store_true")
     ap.add_argument("--bench", default=BENCH, help="bench folder (default $PRIMAVISTA_BENCH or <data>/bench)")
     ap.add_argument("--model", default=None, help="network file (default: the shipped model)")

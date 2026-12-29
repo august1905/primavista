@@ -219,7 +219,9 @@ def read_system_image(gray, model, log=None):
     """One system image (any scale) -> (SystemResult, info). The page pipeline
     finds, scales and crops the system; if it finds several (e.g. part of the
     voice staff above a piano system), the one nearest the image centre is
-    read. Systems are read alone (state = {})."""
+    read, and of a system of more than two staves (the voice joined to the
+    piano by the start barline) the piano's two (pages.central_system).
+    Systems are read alone (state = {})."""
     from primavista import pages, reader
     padded = pad_white(gray)
     page = pages.prepare_page(pages.PageSource("system", padded), 2)
@@ -227,9 +229,7 @@ def read_system_image(gray, model, log=None):
     info = {"crops": len(crops), "interline": None if page.interline is None else round(page.interline, 2)}
     if not crops:
         raise ValueError("no system found")
-    cy = page.img.shape[0] / 2
-    k = min(range(len(crops)), key=lambda i: abs((page.boxes[i][0] + page.boxes[i][1]) / 2 - cy))
-    res, _, tm = reader.read_array(crops[k], model, state={}, log=log)
+    res, _, tm = reader.read_array(pages.central_system(page, 2)[0], model, state={}, log=log)
     info["timing"] = {a: round(b, 3) for a, b in tm.items()}
     return res, info
 

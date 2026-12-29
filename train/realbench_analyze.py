@@ -137,9 +137,7 @@ def overlay(item, out_png, text_lines, page_mode=False, staves=2):
         crops = page.crops()
         panels.append(fit(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)))
     if crops:
-        cy = page.img.shape[0] / 2
-        k = min(range(len(crops)), key=lambda i: abs((page.boxes[i][0] + page.boxes[i][1]) / 2 - cy))
-        c = crops[k]
+        c = pages.central_system(page, 2)[0]                 # as real_bench reads it
         system = staff.find_staves(c)                        # as reader.read_array does
         il = system.interline if system.staves else staff.CANON_S
         out = net.infer(model, c, interline=il)

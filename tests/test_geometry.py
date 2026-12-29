@@ -3,6 +3,7 @@ tilted, blurred and faint staves are found and straightened; a page the old
 straight-line finder already reads well is left exactly as it was."""
 import cv2
 import numpy as np
+import pytest
 
 from primavista import geometry, pages
 
@@ -111,6 +112,20 @@ def test_the_back_page_showing_through_is_not_a_staff():
     assert [round(t["top"]) for t in found] == [round(c[0](700)) for c in truth]
 
 
+def test_staves_fading_down_a_photographed_page_all_stay():
+    # ink fading from black at the top to light grey at the bottom (a photo
+    # lit or focused unevenly): binarizing drops the last staff's lines
+    # where it keeps its neighbour's, yet it is no show-through (its lines
+    # are about as dark as the staff's next to it)
+    img, truth = _page(n=6, S=12.0, gap=7.0)
+    k = np.linspace(1.0, 50 / 255.0, img.shape[0])[:, None]
+    img = cv2.GaussianBlur(255 - (255 - img.astype(np.float32)) * k, (0, 0), 1.2)
+    img = np.clip(img, 0, 255).astype(np.uint8)
+    found = geometry.find_staves(img)
+    assert [round(t["top"]) for t in found] == [round(c[0](700)) for c in truth]
+    assert min(t["ink"] for t in found) < geometry.SHOW_THROUGH    # (binarizing lost it)
+
+
 def test_a_dark_striped_area_is_not_a_staff():
     # five dark lines on a dark band (video footage, a keyboard's edge)
     img = np.full((600, 1000), 255, np.uint8)
@@ -195,3 +210,175 @@ def test_a_straight_clean_page_is_left_exactly_as_it_was(monkeypatch):
     assert len(pg.staves) == len(truth)
     assert np.array_equal(pg.img, old.img)
     assert pg.boxes == old.boxes
+
+
+def _dashed_page(S=12.0, seed=0):
+    """Six staves, some with lines broken into dashes (as binarizing breaks
+    thin lines on a low-resolution scan): (dash, gap) in spaces, None solid."""
+    kinds = ((None, None), (3.0, 1.2), (1.2, 0.6), (1.2, 0.6), (None, None), (1.0, 0.5))
+    rng = np.random.default_rng(seed)
+    w, gap = 1400, 7.0
+    img = np.full((int(300 + len(kinds) * (4 + gap) * S), w), 255, np.uint8)
+    tops, top = [], 140.0
+    for d, g in kinds:
+        tops.append(top)
+        for k in range(5):
+            y = int(round(top + k * S))
+            if d is None:
+                cv2.line(img, (60, y), (w - 60, y), 0, 1)
+                continue
+            x = 60 + int(rng.integers(0, int((d + g) * S)))
+            while x < w - 60:
+                L = int(d * S * rng.uniform(0.7, 1.3))
+                cv2.line(img, (x, y), (min(w - 60, x + L), y), 0, 1)
+                x += L + int(g * S * rng.uniform(0.7, 1.3))
+        for x in range(140, w - 100, 42):
+            yy = int(top + rng.integers(-2, 11) * S / 2)
+            cv2.ellipse(img, (x, yy), (7, 5), -20, 0, 360, 0, -1)
+            cv2.line(img, (x + 6, yy), (x + 6, yy - int(3.3 * S)), 0, 1)
+        top += (4 + gap) * S
+    return img, tops
+
+
+def test_staves_whose_lines_binarizing_broke_into_dashes_are_found(monkeypatch):
+    img, tops = _dashed_page()
+    found = geometry.find_staves(img)
+    assert [round(t["top"]) for t in found] == [round(t) for t in tops]
+    # without the second look (gaps bridged) the dashed staves are lost
+    monkeypatch.setattr(geometry, "BROKEN", 0.0)
+    assert len(geometry.find_staves(img)) < len(tops)
+
+
+def test_a_curled_page_the_page_dewarp_took_is_straightened_by_its_staves():
+    # the page-wide dewarp (one vertical shift per column) leaves a curled
+    # page's staves bowing a little; where the tracked staves still bow more
+    # than BOW_MAX they straighten the page themselves, so every system crop
+    # comes out level
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "train"))
+    import eval_pages
+    img, truth = _page(bend=14)
+    pg = pages.prepare_page(pages.PageSource("page 1", img), None)
+    assert [len(s) for s in pg.systems] == [1] * len(truth)
+    assert max(eval_pages.bow(c) for c in pg.crops()) < 0.1
+
+
+def test_a_staff_read_a_line_off_does_not_overrule_the_tracks():
+    # the first reading of a curled photo found a piece of a staff a line
+    # and a bit off (its five lines from a beam down) beside the real staves;
+    # it is no staff the tracks lost (one lies right there), so the tracks,
+    # which follow every staff, win
+    from primavista import staves as staves_
+    img, truth = _page(n=2)
+    dark = staves_.binarize(img)
+    tracks = geometry.find_staves(img, dark)
+    assert len(tracks) == 2
+    keys = ("ys", "top", "bot", "S", "lw", "x0", "x1")
+    first = [{k: t[k] for k in keys} for t in tracks]
+    S = first[0]["S"]
+    off = dict(first[0], ys=[y + 1.3 * S for y in first[0]["ys"]], top=first[0]["top"] + 1.3 * S,
+               bot=first[0]["bot"] + 1.3 * S, x0=500, x1=900)
+    got, warp = pages.track_staves(img, dark, first[:1] + [off] + first[1:], None)
+    assert len(got) == 2 and warp is None
+    # a staff the tracks really lost (none near it) still keeps the first reading
+    lost = dict(first[1], ys=[y + 8 * S for y in first[1]["ys"]], top=first[1]["top"] + 8 * S,
+                bot=first[1]["bot"] + 8 * S)
+    got, _ = pages.track_staves(img, dark, first + [lost], None)
+    assert len(got) == 3
+    # and so does a whole staff a track left (the track gone astray along beams)
+    whole = dict(first[1], ys=[y + 2 * S for y in first[1]["ys"]], top=first[1]["top"] + 2 * S,
+                 bot=first[1]["bot"] + 2 * S)
+    got, _ = pages.track_staves(img, dark, first[:1] + [whole], None)
+    assert [round(o["top"]) for o in got] == [round(first[0]["top"]), round(whole["top"])]
+    # with no first reading at all (a camera image) the tracks stand
+    got, _ = pages.track_staves(img, dark, [], None)
+    assert len(got) == 2
+
+
+@pytest.mark.parametrize("tilt,bend,gap", [(0.04, 0, (400, 900)), (0.0, 30, (200, 600)), (0.02, 20, (500, 950))])
+def test_a_staff_a_glare_spot_cut_in_two_on_a_bent_page_is_one_staff(tilt, bend, gap):
+    # a glare spot washed out the middle of one staff of a tilted or curled
+    # photo: its two pieces lie at different heights because the page's
+    # lines rise or fall in between, as the staves above and below show
+    img, truth = _page(n=3, tilt=tilt, bend=bend)
+    curves = truth[1]
+    for x in range(*gap):
+        img[int(curves[0](x) - 14):int(curves[4](x) + 14), x] = 255
+    found = geometry.find_staves(img)
+    assert len(found) == 3
+    assert all(st["x0"] < 80 and st["x1"] > 1320 for st in found)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_a_staff_ends_where_its_lines_do_not_in_a_speckled_margin(seed):
+    # a photographed page's shaded margin, speckled by binarizing, a space
+    # and a bit beside the staves' start: its speckle passes for lines here
+    # and there, and the gap bridging (meant for a clef and key) ran the
+    # staves on into it; a space of bare paper now stops them
+    img, truth = _page(n=3, seed=seed)
+    img[:, :200] = 255
+    for c in truth:
+        cv2.line(img, (200, int(c[0](200))), (200, int(c[4](200))), 0, 2)
+    strip = np.random.default_rng(seed).random((img.shape[0], 75)) < 0.3
+    img[:, 110:185][strip] = 0
+    found = geometry.find_staves(img)
+    assert len(found) == 3
+    assert all(abs(st["x0"] - 200) <= 4 for st in found)
+
+
+@pytest.mark.parametrize("s_left,s_right,gap", [(18.6, 21.4, (600, 800)), (18.4, 21.6, (500, 900))])
+def test_pieces_of_a_staff_measured_apart_are_one_staff(s_left, s_right, gap):
+    # a staff crowded with beams and ledger lines, its lines lost between
+    # two pieces: each piece measures its spacing a little off the page's,
+    # one under it and one over (more than a tenth apart from each other),
+    # yet both are near the page's spacing and at one height: one staff
+    img = np.full((1100, 1500), 255, np.uint8)
+    for k, top in enumerate((100, 300, 500, 700, 900)):
+        for i in range(5):
+            if k == 2:
+                cv2.line(img, (100, int(top + i * s_left)), (gap[0], int(top + i * s_left)), 0, 2)
+                cv2.line(img, (gap[1], int(top + i * s_right)), (1400, int(top + i * s_right)), 0, 2)
+            else:
+                cv2.line(img, (100, top + i * 20), (1400, top + i * 20), 0, 2)
+        rng = np.random.default_rng(k)
+        for x in range(160, 1400, 70):
+            y = int(top + rng.integers(0, 9) * 10)
+            cv2.ellipse(img, (x, y), (10, 7), -20, 0, 360, 0, -1)
+            cv2.line(img, (x + 9, y), (x + 9, y - 60), 0, 2)
+    found = geometry.find_staves(img)
+    assert len(found) == 5
+    assert abs(found[2]["x0"] - 100) <= 4 and abs(found[2]["x1"] - 1400) <= 4
+
+
+def test_a_staff_cut_by_the_image_edge_is_measured_without_error():
+    # a photo's frame cuts through the top staff: its top line lies on the
+    # image's first row, so the rows around it run past the edge
+    img = np.full((300, 800), 255, np.uint8)
+    S = 20
+    for top in (1, 150):
+        for i in range(5):
+            cv2.line(img, (50, top + i * S), (750, top + i * S), 0, 2)
+    staves = [{"ys": [float(top + i * S) for i in range(5)], "top": float(top), "bot": float(top + 4 * S),
+               "S": float(S), "x0": 50, "x1": 750} for top in (1, 150)]
+    xs, c, d = geometry.line_contrast(img, staves[0])
+    assert len(xs) == len(c) > 0 and (c > 0).all()
+    assert geometry.restore_ink(img, staves).shape == img.shape
+
+
+def test_a_track_with_a_long_gap_does_not_bulge_between_its_samples():
+    # a staff seen in one strip, then not for forty spaces, then in five
+    # strips (a photo's glare, a blurred stretch): a cubic through those
+    # samples swings six spaces away where nothing was seen, which put the
+    # staff (and the curl warp built from it) far off its lines
+    S = 11.2
+    xs = [336, 819, 840, 861, 882, 903]
+    ys = [224, 224, 230, 229, 228, 226]
+    p = geometry._fit(xs, ys, 1200, S)
+    grid = np.linspace(336, 903, 200)
+    assert np.abs(np.polyval(p, grid) - np.interp(grid, xs, ys)).max() <= S
+    # dense samples along a bent line keep their curve
+    xd = np.arange(100, 1100, 22)
+    yd = 300 + 40 * np.sin((xd - 100) / 1000 * np.pi)
+    pd = geometry._fit(xd, yd, 1200, 20.0)
+    assert len(pd) == 4 and np.abs(np.polyval(pd, xd) - yd).max() < 2

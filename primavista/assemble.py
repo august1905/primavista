@@ -4169,6 +4169,24 @@ def _attach_marks(a, res):
             raise
 
 
+def _attach_text(a, res):
+    """Text and numbers (text.py): dynamics, words, tempo, chord symbols,
+    lyrics, fingerings, volta numbers, multi-bar rest counts, bar numbers;
+    read from the image, or given (opts "text_items": TextItems, e.g. a
+    born-digital PDF's own text). Like the marks, a failure keeps the
+    system without them."""
+    from . import text
+    opts = a.opts or {}
+    if not opts.get("text", True):
+        return
+    try:
+        text.attach(a, res, items=opts.get("text_items"))
+    except Exception as e:  # noqa: BLE001
+        res.log.append(f"text not written: {type(e).__name__}: {e}")
+        if (a.opts or {}).get("strict_marks"):
+            raise
+
+
 def assemble(dets, state=None, system=None, opts=None):
     """Read one system. Returns (SystemResult, state_out, info)."""
     if system is None:
@@ -4178,6 +4196,7 @@ def assemble(dets, state=None, system=None, opts=None):
     a.stripes = stripes
     res = a.run()
     _attach_marks(a, res)
+    _attach_text(a, res)
     st = getattr(a, "state_out", dict(state or {}))
     st = dict(st)
     st["seen"] = True

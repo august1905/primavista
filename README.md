@@ -124,21 +124,22 @@ right. These images were made the same way as the training data, so primavista h
 home advantage. On 8 real piano videos, the bars that don't add up went from 314
 with Audiveris to 116.
 
-Audiveris reads much more than this does: other instruments, lyrics, text, and
-it has an editor. If your scans are clean, try it too.
+Audiveris reads much more than this does: other instruments, and it has an
+editor. If your scans are clean, try it too.
 
 ## What it writes
 
 | | |
 |---|---|
-| Written | notes, chords, rests, voices, accidentals, clefs and clef changes, key and time signatures, ties, tuplets, grace notes, beams, barlines, repeats, voltas, octave lines (8va, 8vb, 15ma, 15mb), slurs, staccato, accent, tenuto, marcato, fermatas, trills and other ornaments, arpeggios, tremolos, breath marks and caesuras, hairpins, pedal marks, segno and coda |
-| Found, not written yet | dynamics, tempo and other words, chord names, lyrics, fingerings, bar numbers (they need a text reader); the bar count of a multi-bar rest (written as one bar) and the number printed on a volta (voltas are numbered in order) |
+| Written | notes, chords, rests, voices, accidentals, clefs and clef changes, key and time signatures, ties, tuplets, grace notes, beams, barlines, repeats, voltas with their printed numbers, multi-bar rests, octave lines (8va, 8vb, 15ma, 15mb), slurs, staccato, accent, tenuto, marcato, fermatas, trills and other ornaments, arpeggios, tremolos, breath marks and caesuras, hairpins, pedal marks, segno and coda; dynamics, tempo marks and metronome marks, other words (D.C., D.S., Fine and To Coda also as jumps), chord symbols, lyrics (with their verses and hyphens) and fingerings, read by a small text reader |
+| Checked, not written | bar numbers (a printed number that differs from the count is reported) |
 | Used, not written | braces and brackets (to group staves into lines) |
 
 ## What it doesn't do
 
 - Handwritten music, and fonts that look handwritten (jazz charts), read badly.
-- Lyrics, dynamics, fingerings and chord names are not written to the MusicXML.
+- Text is read word by word in the boxes the network finds; titles, credits and
+  instrument names are not read.
 - More than 3 staves per line, percussion and tablature are not supported.
 - Nested tuplets are not read.
 

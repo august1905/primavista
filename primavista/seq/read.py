@@ -71,7 +71,8 @@ def join_systems(systems):
 def system_crop(gray):
     """One photographed / scanned system (any scale) -> (canonical crop,
     number of systems found): the page pipeline's crop nearest the image
-    centre, as the detector reader gets it on the benchmark."""
+    centre (of a system of more than two staves, the piano's two:
+    pages.central_system), as the detector reader gets it on the benchmark."""
     from .. import pages
     H, W = gray.shape
     py, px = int(0.6 * H), int(0.05 * W)
@@ -81,9 +82,7 @@ def system_crop(gray):
     crops = page.crops()
     if not crops:
         raise ValueError("no system found")
-    cy = page.img.shape[0] / 2
-    k = min(range(len(crops)), key=lambda i: abs((page.boxes[i][0] + page.boxes[i][1]) / 2 - cy))
-    return crops[k], len(crops)
+    return pages.central_system(page, 2)[0], len(crops)
 
 
 def read_system_image(gray, model, beam=1, bar_penalty=0.0):

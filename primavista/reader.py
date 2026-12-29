@@ -192,6 +192,9 @@ def report(res, timing=None, source=None, readings=None):
     return {"schema": 1, "source": source, "n_staves": res.n_staves, "interline": round(res.interline, 3),
             "clefs": [list(c) for c in res.clefs], "key": res.key,
             "time": list(res.time) if res.time else None, "measures": ms, "log": res.log,
+            "texts": [{"kind": t.kind, "text": t.text, "box": [round(float(v), 1) for v in t.box],
+                       "conf": round(float(t.conf), 3), "staff": t.staff} for t in getattr(res, "texts", [])],
+            "bar_numbers": getattr(res, "bar_numbers", []),
             "timing": {k: round(v, 4) for k, v in (timing or {}).items()}}
 
 

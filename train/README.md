@@ -18,12 +18,23 @@ network; training needs an NVIDIA GPU (a laptop 4070 was used).
     python eval_reader.py --ckpt ../data/runs/r1/best.safetensors
     python eval_notes.py --bench <data>/bench_v2 --context   # notes and bars
     python scorecard.py --model FILE        # bench_v2 alone + in context, filed
+    python pagebench.py --count 60          # whole pages, scanned / photographed / filmed
+    python eval_pages.py                    # read them through the CLI, score per kind
     python make_v3.py pool                  # data v3: licence-clean PDMX pool, once
     python make_v3.py cycle --minutes 28    # one time-boxed chunk of train_v3 (resumable;
                                             # --strata camera: a lane working on some strata only)
     python mscore.py build --split val|train --minutes 28   # MuseScore lines from PDMX's PDFs
     python domain_stats.py real|train|report   # real benchmark crops vs training lines
     python contam.py scan|report|quarantine    # keep real-benchmark pieces out of PDMX-derived data
+
+The text reader (dynamics, words, chord symbols, lyrics, numbers) is a
+separate small network, trained on the CPU:
+
+    python text_data.py crops --split train --out train --max-systems 20000
+    python text_data.py crops --split val --out val
+    python train_text.py --run t1 --steps 20000          # a few hours, 2 threads
+    python eval_text.py crops --model ../data/text/runs/t1/best.safetensors
+    python eval_notes.py --keep out && python eval_marks.py --xml out && python eval_text.py bench out
 
 Data goes to `data/` next to this folder, or to `$PRIMAVISTA_DATA`. Text fonts
 come from the Windows font folder, or `$PRIMAVISTA_FONTS`. The music fonts that
@@ -85,9 +96,12 @@ of a rare bit far below 0.5 (tuplet and ending bracket masks never fired);
 | `contam.py` | benchmark contamination: music shared with a real benchmark piece |
 | `reader_data.py`, `train_reader.py`, `eval_reader.py` | the network |
 | `eval_notes.py`, `scoring.py`, `musicxml_events.py` | score the finished music |
+| `eval_marks.py` | score the marks and text besides the notes |
 | `eval_heads.py` | notehead attributes on the bench, network vs assembler |
+| `text_data.py`, `text_synth.py`, `train_text.py`, `eval_text.py` | the text reader |
 | `make_eval.py`, `sources.py` | evaluation sets; licences of downloaded music |
 | `scorecard.py` | scores a model with confidence intervals, keeps a results table |
+| `pagebench.py`, `pagedegrade.py`, `eval_pages.py` | whole pages: render, scan / photograph / curl / film, read and score per kind; the page step alone on real page sets (`--geometry`, `--real`) |
 
 ## Where the training music came from
 
@@ -186,6 +200,7 @@ items involved, so scores can be given on clean items too.
 | bench (v1) | 300 | kept as made, for comparison with old numbers |
 | bench_v2 | 300 | bench v1's design, ids, seeds and degradations; generated lines cut with the crop rule below (lines it doesn't touch are pixel-identical to v1); the 35 lines from music21's corpus replaced by OpenScore Lieder songs (CC0) |
 | ablation | 1,000 | a third each clean / scan / video; strata of octave clefs, ottava marks, tuplets, grace notes, multi-voice, arpeggios, cut edges (80 each), songs (60), ordinary lines (380); every line lists all its features |
+| pagebench | 60 pages x 5 | whole made-up pieces (scoregen, licence-clean), 1-3 staves per system, a third one or two systems, at least 3 spaces of paper around the ink; each page clean (another resolution), scanned (skew, bleed-through, spine, 150-400 dpi, sometimes binarized, keeping the staff lines), photographed (perspective, rotation, bend, defocus, uneven light, shadow, glare, table, JPEG), photographed curled, and as a video frame (its top systems); truth = the page's notes, rests and bars; seeds 9,500,000+ |
 | rareval | varies | generator knobs turned up in rotation; lines chosen until every class the generator draws often enough has at least 50 objects (rarer ones are listed in `info.json`), for checkpoint selection; an interrupted build resumes |
 
 Every evaluation line passes `checks.spelling_problems` (each truth pitch
@@ -329,7 +344,7 @@ layout     {n_staves, gaps (spaces), tops (px of each staff's top line), S: 20,
             cut: {x0 (page px of column 0), bands [[up, lo, y_dst] per staff]}}
 staves     [{index, n, lines [5 y, top->bottom], x0, x1, line_width}]
 objects    [{cls, name, bbox [x0,y0,x1,y1], c [cx,cy], owner (MEI/SVG id), staff?, flags...,
-             text (texts only)}]
+             text (texts; dynamics: the letters of their glyphs)}]
 stems      [{x, y0, y1, w, owner (note or chord id), grace?, foreign?}]
 beams      [{poly [[x,y]x4], beam (id), level (0 = outermost), covers [note/chord ids whose stems it spans]}]
 barlines   [{x, y0, y1, w, kind thin|thick, measure}]

@@ -112,6 +112,25 @@ def staff_events(measures):
     return bars
 
 
+def _rest_bars(path):
+    """Indices of the bars a multi-bar rest stands for after its first one
+    (<multiple-rest>n: the next n-1 bars): the truth counts the rest as one
+    bar, the MusicXML writes all n."""
+    out = set()
+    try:
+        root = ET.parse(path).getroot()
+    except Exception:  # noqa: BLE001
+        return out
+    part = root.find("part")
+    if part is None:
+        return out
+    for i, m in enumerate(part.findall("measure")):
+        n = m.findtext("attributes/measure-style/multiple-rest")
+        if n and n.strip().isdigit():
+            out.update(range(i + 1, i + int(n)))
+    return out
+
+
 def read_chunk(paths, n_staves):
     """Return dict with measures + attributes, or None."""
     measures, attrs = [], {"fifths": None, "time": None, "clefs_first": [],
@@ -164,7 +183,10 @@ def read_chunk(paths, n_staves):
                 })
             per_staff.append(ms)
         n_meas = max(len(x) for x in per_staff) if per_staff else 0
+        covered = _rest_bars(path)
         for i in range(n_meas):
+            if i in covered:
+                continue
             row = [x[i] if i < len(x) else None for x in per_staff]
             if not any(r and r["has_content"] for r in row):
                 continue

@@ -1201,8 +1201,8 @@ class SystemCrop:
             dets = self.merge_net(dets, model, system)
         tm["net"] = time.perf_counter() - t
         t = time.perf_counter()
-        res, st, a = _assemble.assemble(dets, state=state, system=system)
-        vectext.annotate(res, self, a)
+        res, st, a = _assemble.assemble(dets, state=state, system=system,
+                                        opts={"text_items": vectext.text_items(self)})
         tm["assemble"] = time.perf_counter() - t
         res.log.append(f"read from the PDF's vectors ({self.page.mode}: {self.page.reason})")
         return res, st, tm
