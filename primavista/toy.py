@@ -893,6 +893,8 @@ class Engraver:
 
     def _beam(self, es):
         notes = es
+        if any("knee" in e.marks for e in notes) and len({h["staff"] for e in notes for h in e.heads}) > 1:
+            return self._knee_beam(notes)
         votes = [e.stem for e in notes if e.stem]
         if len(set(votes)) > 1 and all(len({h["staff"] for h in e.heads}) == 1 for e in notes)                 and getattr(notes[0], "layers", 1) == 1:
             steps = [h["step"] for e in notes for h in e.heads]
@@ -921,9 +923,46 @@ class Engraver:
             e._stemmed = True
             e._beamed = bid
         nb = [TYPE_BEAMS[e.typ] for e in notes]
+        self._beam_levels(notes, nb, lambda lvl: (yb + (lvl - 1) * (th + gap), yb + (lvl - 1) * (th + gap) + th)
+                          if stem == "up" else (yb - (lvl - 1) * (th + gap) - th, yb - (lvl - 1) * (th + gap)))
+
+    def _knee_beam(self, notes):
+        """A beam between the staves ("+knee" on a note of a group with heads
+        on two staves: a voice crossing them): the upper staff's notes
+        stemmed down to it, the lower staff's up; the beams past the first
+        stacked under it, each apart (separate ink), so a down stem's
+        outermost beam is the lowest and an up stem's the highest."""
+        top_staff = min(h["staff"] for e in notes for h in e.heads)
+        for e in notes:
+            stem = "down" if all(h["staff"] == top_staff for h in e.heads) else "up"
+            if e.stem != stem:
+                e.stem = stem
+                self._place_heads(e, e.x, stem, e.hw)
+                self._rehead(e)
+        th, gap = 0.5 * IL, 0.25 * IL
+        nb = [TYPE_BEAMS[e.typ] for e in notes]
+        depth = max(nb) * th + (max(nb) - 1) * gap
+        lo = max(h["y"] for e in notes if e.stem == "down" for h in e.heads)
+        hi = min(h["y"] for e in notes if e.stem == "up" for h in e.heads)
+        y_top = (lo + hi) / 2 - depth / 2
+        y_bot = y_top + depth
+        for e in notes:
+            ys = [h["y"] for h in e.heads]
+            if e.stem == "down":
+                self.vline("stem", e.stem_x, min(ys), y_bot, 2.0)
+                e._end_y = y_bot
+            else:
+                self.vline("stem", e.stem_x, y_top, max(ys), 2.0)
+                e._end_y = y_top
+            e._stemmed = True
+            e._beamed = id(notes)
+        self._beam_levels(notes, nb, lambda lvl: (y_top + (lvl - 1) * (th + gap), y_top + (lvl - 1) * (th + gap) + th))
+
+    def _beam_levels(self, notes, nb, level_y):
+        """The beams of each level (level_y(lvl) = its rows), runs of notes
+        with that many beams joined, a lone one hooked."""
         for lvl in range(1, max(nb) + 1):
-            off = (lvl - 1) * (th + gap)
-            ya, yb2 = (yb + off, yb + off + th) if stem == "up" else (yb - off - th, yb - off)
+            ya, yb2 = level_y(lvl)
             i = 0
             while i < len(notes):
                 if nb[i] < lvl:

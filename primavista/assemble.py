@@ -23,6 +23,9 @@ from .model import (Cand, Event, Measure, Note, SystemResult, TupletHint, TYPE_D
 # ----------------------------------------------------------------------------- constants
 CLEF_OF = {"clef_G": ("G", 2, 0), "clef_F": ("F", 4, 0), "clef_C": ("C", 3, 0), "clef_G8vb": ("G", 2, -1),
            "clef_G8va": ("G", 2, 1), "clef_F8vb": ("F", 4, -1), "clef_perc": ("G", 2, 0)}
+# the clefs a staff's key signature may show it has instead of the one read
+# (treble, bass, alto, tenor: their key signatures stand a step apart)
+KEY_CLEFS = (("G", 2, 0), ("F", 4, 0), ("C", 3, 0), ("C", 4, 0))
 # diatonic index (C0 = 0) of the bottom staff line for a clef
 _BOTTOM = {("G", 2): 4 * 7 + 2, ("F", 4): 2 * 7 + 4, ("C", 3): 3 * 7 + 3, ("C", 4): 3 * 7 + 1,
            ("C", 1): 4 * 7 + 0, ("C", 2): 3 * 7 + 5, ("F", 3): 2 * 7 + 6, ("G", 1): 4 * 7 + 4}
@@ -44,6 +47,10 @@ OTTAVA = {"ottava_8va": 1, "ottava_8vb": -1, "ottava_15ma": 2, "ottava_15mb": -2
 C_OVERFULL = 15.0     # a bar that only reads longer than its time signature
 C_SPLIT = 1.0         # reading a one-voice-looking staff as two voices
 N_SOLS = 8            # readings the solver returns per bar (the best first)
+# search work (rhythm.solve's count, ~0.25 s of one core per 150k) after which
+# a bar tries no more voice readings (splits, flipped guesses): one time budget
+# shared by its attempts. Bench: 1 bar in 366 goes past it
+BAR_WORK = 600_000
 N_READINGS = 3        # alternative readings kept per bar that SOUND different from the best
 # time signatures: a digit the net is less sure of than TS_SURE leaves the
 # meter to the notes; one seen at TS_SEEN marks that a time signature is
@@ -58,13 +65,90 @@ TS_WEAK = 0.15
 P_SEEN_KNOWN, P_SEEN_NEW = 0.5, 2.0
 P_HIDDEN_KNOWN, P_HIDDEN_NEW = 3.0, 10.0
 P_PRINTED_SAME = 1.0   # keeping the meter where a time signature is printed (it marks a change)
-METER_MARGIN = 1.0     # an inferred meter other than the bars' vote must read the system this much cheaper
-# the meters tried besides the bars' vote (a 7/8 that reads a 2/4 system's
-# short bars cheaply is no reason to infer it)
-COMMON_METERS = {(2, 4), (3, 4), (4, 4), (2, 2), (3, 8), (6, 8), (9, 8), (12, 8), (6, 4), (3, 2)}
 # a key signature on a staff whose clef went unread starts after the clef's
 # room: up to this many spaces after the staff's start
 KEY_REACH_NO_CLEF = 7.5
+# a meter no time signature shows (a page from the middle of a piece): the
+# cost of each bar length before the bars' evidence, about 2 ln(p_max / p)
+# with p how often pieces are in it (OpenScore Lieder and PDMX: 4/4 and 2/2
+# 47%, 3/4 and 6/8 29%, 2/4 13%, 6/4, 3/2 and 12/8 4%, 3/8 3%, 9/8 2%, 4/2 1%,
+# 5/4 0.3%, 5/8 and 7/8 0.1%). Lengths in quarters; 3 and 6 are simple or
+# compound by the beaming (_meter_for)
+METER_PRIOR = {F(4): 0.0, F(3): 1.0, F(2): 2.5, F(6): 5.2, F(3, 2): 5.8, F(9, 2): 6.6, F(8): 7.4,
+               F(5): 10.0, F(5, 2): 12.0, F(7, 2): 12.0}
+# the same by the system's beaming (Assembler._beam_counts): more beam groups
+# a compound beat long (3/2 quarters: three eighths, six 16ths) than a simple
+# one (1 or 2 quarters), or fewer. From 4-bar stretches of the same sources,
+# their beam groups' note values as printed (groups with a tuplet number or
+# bracket left out): compound-beamed, 3/4|6/8 68%, 9/8 8%, 4/4 9%, 12/8|6/4 7%,
+# 3/8 8%; simple-beamed, 4/4 54%, 3/4 22%, 2/4 21%, 6/4 2%. With no beam
+# groups or as many of each, METER_PRIOR
+METER_PRIOR_BEAMED = {
+    "compound": {F(3): 0.0, F(4): 4.1, F(9, 2): 4.2, F(3, 2): 4.3, F(6): 4.7, F(2): 8.4, F(5): 11.6,
+                 F(8): 13.0, F(5, 2): 14.0, F(7, 2): 14.0},
+    "simple": {F(4): 0.0, F(3): 1.8, F(2): 1.9, F(6): 7.0, F(3, 2): 8.3, F(8): 9.2, F(9, 2): 9.8,
+               F(5): 11.2, F(5, 2): 14.0, F(7, 2): 14.0}}
+
+
+def _bar_state(m):
+    """What solving a bar changes: the bar's fields, its events' (all it had
+    and any the solver made) and their notes'; _bar_restore puts it back."""
+    def own(o):
+        return {k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
+                for k, v in o.__dict__.items()}
+    evs = list({id(e): e for e in list(m.all_events) + list(m.events)}.values())
+    return own(m), [(e, own(e), [(nt, own(nt)) for nt in e.notes]) for e in evs]
+
+
+def _bar_restore(m, state):
+    md, evs = state
+    m.__dict__.clear()
+    m.__dict__.update(md)
+    for e, ed, notes in evs:
+        e.__dict__.clear()
+        e.__dict__.update(ed)
+        for nt, nd in notes:
+            nt.__dict__.clear()
+            nt.__dict__.update(nd)
+
+
+def meter_prior(b3, b2):
+    """The cost of each bar length before the bars' evidence, given b3 beam
+    groups a compound beat long and b2 a simple one's."""
+    return METER_PRIOR_BEAMED["compound"] if b3 > b2 else METER_PRIOR_BEAMED["simple"] if b2 > b3 else METER_PRIOR
+
+
+METER_EXACT = 2         # likeliest candidates solved bar by bar per system (the rest estimated from free lengths)
+METER_BAR_CAP = C_OVERFULL  # what a bar misread whatever the meter costs: none costs more in any meter
+METER_SETTLE = 30.0     # a lead this large over the next meter settles it: later systems take it as known
+TS_CAND_MISS = 6.0      # a meter no reading of a seen time signature's unread digits gives (a short bar's cost)
+
+
+def meter_for(L, compound=False):
+    """The time signature of bars L quarters long (compound: beamed in threes)."""
+    L = F(L)
+    if L in (3, 6):
+        return (int(2 * L), 8) if compound else (int(L), 4)
+    if L == 8:
+        return (4, 2)
+    if L.denominator == 2:
+        return (int(2 * L), 8)
+    return (int(L), 4)
+
+
+def pooled_meter(state):
+    """The meter the evidence pooled in `state` ("meter_pool": [[num, den, cost]]
+    per bar length, "meter_beam": beam groups in threes and in twos/fours)
+    favours with the prior: ((num, den), lead over the next one), or (None, 0)."""
+    pool = {F(a, b): c for a, b, c in (state.get("meter_pool") or [])}
+    if not pool:
+        return None, 0.0
+    b3, b2 = (state.get("meter_beam") or (0, 0))[:2]
+    prior = meter_prior(b3, b2)
+    tot = sorted((pool.get(L, 0.0) + prior[L], L) for L in METER_PRIOR)
+    lead = tot[1][0] - tot[0][0] if len(tot) > 1 else 1e9
+    return meter_for(tot[0][1], b3 > b2), lead
+
 # the first accidental of a key signature after the system's opening clef:
 # up to this many spaces after the clef's box (scanned engravings leave up to
 # ~2 spaces; 1.6 lost the key of whole OLiMPiC pieces)
@@ -230,6 +314,7 @@ def _stem_majority(dirs):
 
 
 # ----------------------------------------------------------------------------- the assembler
+
 class Assembler:
     def __init__(self, dets, system=None, state=None, opts=None):
         self.d = dets
@@ -263,6 +348,7 @@ class Assembler:
             res.log.append("no staves found")
             return res
         self.n = len(st)
+        self._braced = None              # (_one_instrument)
         self.cut_rows = self._band_cuts()
         self._barlines()
         self._stems()
@@ -629,11 +715,26 @@ class Assembler:
                 c = c
             clefs[s].append((g.cx, g.x0, c, g))
         for s in clefs:
-            clefs[s].sort(key=lambda t: t[0])
+            # one clef per spot: the net may see one clef as two (a C clef
+            # also as an F, or twice a line apart); the one it is surest of
+            keep = []
+            for t in sorted(clefs[s], key=lambda t: t[0]):
+                if keep and t[0] - keep[-1][0] < 1.0 * il:
+                    if t[3].score > keep[-1][3].score:
+                        keep[-1] = t
+                else:
+                    keep.append(t)
+            clefs[s] = keep
         self.clef_list = clefs
         prev = self.state.get("clefs") or []
+        prev_src = self.state.get("clef_src") or []
         self.init_clef = {}
         self.printed_clef = {}
+        # where each staff's opening clef comes from: read here ("printed"),
+        # kept from a clef read in an earlier system ("carried"), or guessed
+        # ("default", also when carried from a guess): a later system that
+        # reads the staff's clef settles a guess (reader.read_images)
+        self.clef_src = {}
         for s in range(self.n):
             lst = clefs.get(s, [])
             fx = self.first_x.get(s, 1e9)
@@ -641,11 +742,15 @@ class Assembler:
             if initial:
                 self.init_clef[s] = initial[0][2]
                 self.printed_clef[s] = True
+                self.clef_src[s] = "printed"
             else:
                 default = ("G", 2, 0) if s == 0 and self.n > 1 else ("F", 4, 0) if s == self.n - 1 and self.n > 1 \
                     else ("G", 2, 0)
-                self.init_clef[s] = tuple(prev[s]) if s < len(prev) and prev[s] else default
+                carried = s < len(prev) and prev[s]
+                self.init_clef[s] = tuple(prev[s]) if carried else default
                 self.printed_clef[s] = False
+                self.clef_src[s] = "default" if not carried or (s < len(prev_src) and prev_src[s] == "default") \
+                    else "carried"
         # key signatures: runs of accidentals right after a clef or a barline, before notes
         self.key_changes = []      # (x, fifths)
         # one accidental read twice (two boxes on one glyph, a weaker one a
@@ -658,6 +763,7 @@ class Assembler:
                 accs.append(g)
             else:
                 dup_of[id(g)] = k
+        self._clefs_from_keys(accs)
         self.keysig_ids = set()
         self.init_key = None
         anchors = []               # (x_after, staff, kind)
@@ -830,9 +936,64 @@ class Assembler:
                     break
         return out
 
-    def _key_run(self, accs, s, xa, reach=1.6):
+    def _clefs_from_keys(self, accs):
+        """A key signature's accidentals stand where the staff's clef puts
+        them (a flat key's first flat on the middle line under a treble clef,
+        a space lower under an alto clef, a line lower under a bass clef). A
+        staff whose opening key signature reads in another of the common
+        clefs (KEY_CLEFS), and less of it or none in the clef it has, has
+        that clef when the key is the one the other staves read (a staff
+        alone: when it has two or more accidentals and reads in no other
+        clef; never when the other staves read none): the net read its clef
+        as another (an alto clef as a bass or a treble clef) or not at all."""
+        from collections import Counter
+        self.clef_notes = []
+        reads, where = [], []
+        for s in range(self.n):
+            fx = self.first_x.get(s, 1e9)
+            lst = [t for t in self.clef_list.get(s, []) if t[0] < fx]
+            xa, reach = ((lst[0][3].x1, KEY_REACH_CLEF) if lst
+                         else (self.sys.staves[s].x0, KEY_REACH_NO_CLEF))
+            got = {}
+            for c in KEY_CLEFS + (tuple(self.init_clef[s]),):
+                r = self._key_run(accs, s, xa, reach, clef=c)
+                got[c] = r[0] if r and not r[3] else 0
+            reads.append(got)
+            where.append(lst[0] if lst else None)
+        for s in range(self.n):
+            got, cur = reads[s], tuple(self.init_clef[s])
+            alts = [c for c in KEY_CLEFS if got[c] and abs(got[c]) > abs(got[cur])]
+            if not alts:
+                continue
+            others = Counter(reads[t][tuple(self.init_clef[t])] for t in range(self.n) if t != s)
+            others.pop(0, None)
+            if others:
+                key = max(others, key=lambda f: (others[f], abs(f)))
+                alts = [c for c in alts if got[c] == key]
+            elif self.n > 1:
+                # the other staves show no key signature: the piece is in C,
+                # and what stands after this staff's clef is no key's.
+                # Regression: quartet camera pages, a violin's two sharps a
+                # step off read as an alto clef's key, the page in that key
+                continue
+            else:
+                alts = [c for c in alts if abs(got[c]) >= 2 and got[cur] == 0]
+            if len(alts) != 1:
+                continue
+            c = alts[0]
+            self.init_clef[s] = c
+            if where[s] is not None:
+                self.clef_list[s] = [(t[0], t[1], c, t[3]) if t is where[s] else t for t in self.clef_list[s]]
+            else:
+                self.clef_src[s] = "keyed"
+            self.clef_notes.append(f"staff {s + 1}: the key signature ({got[c]}) stands where a {c[0]}{c[1]} "
+                                   f"clef puts it, not a {cur[0]}{cur[1]} clef "
+                                   f"({'read' if where[s] else 'none read'})")
+
+    def _key_run(self, accs, s, xa, reach=1.6, clef=None):
         """Key signature starting right after x = xa on staff s (its first
-        accidental within `reach` spaces): (fifths, glyph ids, x end) or None."""
+        accidental within `reach` spaces), read in `clef` (default: the clef
+        in force there): (fifths, glyph ids, x end, naturals, glyphs) or None."""
         il = self.il
         st = self.sys.staves[s]
         # (a key's accidentals stand on the staff or a step off it: one far
@@ -845,7 +1006,7 @@ class Assembler:
                       key=lambda g: g.cx)
         if not cand or cand[0].x0 > xa + reach * il:
             return None
-        clef = self.clef_at(s, xa + 1)
+        clef = clef or self.clef_at(s, xa + 1)
         shift = bottom_diatonic(clef) - bottom_diatonic(("G", 2, 0))   # bass: -12 -> steps +... (mod 7)
         # expected steps for this clef: treble steps shifted by the clef's offset (mod 7, kept in staff range)
         def expected(seq):
@@ -1197,6 +1358,7 @@ class Assembler:
             t = self._stem_touch(lab, s)
             if t is not None:
                 self._touch_dirs.setdefault(t, set()).add(s.dir)
+        stacked = []
         for s in cand:
             st = self._stem_stack(lab, s)
             if st is None:
@@ -1205,15 +1367,47 @@ class Assembler:
             s.stack = (outer, ya, yb)
             # the label of the outermost beam: the one every stem of the group reaches
             x0, x1 = int(max(0, s.x - 0.3 * il)), int(min(W, s.x + 0.3 * il + 1))
-            v = lab[outer[0]:outer[1], x0:x1]
-            v = v[v > 0]
-            if v.size == 0:
+
+            def label(r):
+                v = lab[r[0]:r[1], x0:x1]
+                v = v[v > 0]
+                return int(np.bincount(v).argmax()) if v.size else None
+            lbl = label(outer)
+            if lbl is None:
                 continue
-            lbl = int(np.bincount(v).argmax())
             s.beam = lbl
-            by_label.setdefault(lbl, []).append(s)
+            stacked.append((s, lbl, {k for k in map(label, runs) if k is not None}))
             for a, b in runs:
                 (clipped if any(a - 2 <= c <= b + 2 for c in edges) else th).append(b - a)
+        # A kneed beam (stems from both sides: a voice crossing the staves)
+        # has, for each side's stems, the outermost beam on the far side:
+        # when its beams don't touch, the two sides name different beams.
+        # Beams stacked on one stem, each the outermost of stems from the
+        # other side, along the same stretch, are one group. Regression:
+        # OLiMPiC dev, 16ths from the treble down to a note on the bass
+        # staff, that note read in a group of its own and the treble's
+        # last 16th as an 8th
+        outer_dirs = {}
+        for s, lbl, _ in stacked:
+            outer_dirs.setdefault(lbl, set()).add(s.dir)
+        root = {}
+
+        def find(k):
+            while root.get(k, k) != k:
+                k = root[k]
+            return k
+        for s, lbl, labs in stacked:
+            for k in labs:
+                if k == lbl or not (outer_dirs.get(k, set()) - {s.dir}):
+                    continue
+                (a0, a1), (b0, b1) = self._beam_span.get(k, (0, 0)), self._beam_span.get(lbl, (0, 0))
+                if min(a1, b1) - max(a0, b0) >= 0.5 * min(a1 - a0, b1 - b0):
+                    ra, rb = find(k), find(lbl)
+                    if ra != rb:
+                        root[max(ra, rb)] = min(ra, rb)
+        for s, lbl, _ in stacked:
+            s.beam = find(lbl)
+            by_label.setdefault(s.beam, []).append(s)
         # beam thickness: the typical run (two beams merged into one run are
         # rarer), runs the band cut slices aside. Regression: bench 0128 (a
         # bass staff of 16ths cut through its inner beam: the half-beam runs
@@ -2248,6 +2442,7 @@ class Assembler:
         state = self.state
         res.clefs = [self.init_clef[s] for s in range(self.n)]
         res.printed_clefs = [self.printed_clef[s] for s in range(self.n)]
+        res.log.extend(getattr(self, "clef_notes", []))
         x_first = min(self.first_x.values()) if self.first_x else 1e9
         k0 = [kc for kc in self.key_changes if kc[0] < x_first]
         res.key = k0[-1][1] if k0 else state.get("fifths")
@@ -2265,6 +2460,7 @@ class Assembler:
         ottava_in = {int(k): v for k, v in (state.get("ottava") or {}).items()}
         endings_open = state.get("ending")
         measures = []
+        ts_taken = []           # the time signatures read that a bar starts with
         for mi, (x0, x1, lb, rb) in enumerate(bounds):
             m = Measure(x0=x0, x1=x1)
             # time / key changes at the start of this measure
@@ -2274,6 +2470,7 @@ class Assembler:
                     if t is not None:
                         m.time, m.time_symbol = t, sym
                         cur_time = t
+                        ts_taken.append(t)
                     m.ts_unsure = None if sure else (t, cands)
             for (xa, f, xe) in self.key_changes:
                 if mi > 0 and x0 - 0.5 * il <= xa < x1 and xa < self._first_x_in(x0, x1):
@@ -2379,30 +2576,29 @@ class Assembler:
         # ---- voices, candidates, solve
         for m in measures:
             m.all_events = list(m.events)
+        # (bars a meter is chosen by get the full search: _solve_measure)
+        read_ts = bool(ts_taken)
+        meter_open = bool(measures) and not read_ts and (
+            not state.get("time") or bool(state.get("meter_inferred") and not state.get("meter_settled")))
+        unsure = bool(state.get("meter_unsure")) or any(m.ts_unsure is not None for m in measures)
+        self._meter_search = meter_open or unsure
         for mi, m in enumerate(measures):
             self._solve_measure(m, mi, len(measures), res)
-        # no time signature printed or carried: the bars of a system share
-        # one, so the length most of them read is the meter; solve again
-        if measures and all(m.nominal is None for m in measures):
-            opts = self._meter_options(measures, res)
-            if opts:
-                # the meter that explains the whole system at the least cost
-                # (the length most bars read freely first; another length some
-                # bars read, or unmarked triplets read straight, must do better
-                # by METER_MARGIN to replace it)
-                span = range(len(measures))
-                best = None
-                for k, t in enumerate(opts):
-                    c = self._solve_span(measures, span, res, t) + (METER_MARGIN if k else 0.0)
-                    if best is None or c < best[0] - 1e-9:
-                        best = (c, t)
-                t_inf = best[1]
-                if t_inf != opts[-1]:
-                    self._solve_span(measures, span, res, t_inf)
-                res.time, res.time_inferred = t_inf, True
-                res.log.append(f"time signature inferred from the bars: {t_inf[0]}/{t_inf[1]}"
-                               + (f" (of {', '.join(f'{a}/{b}' for a, b in opts)})" if len(opts) > 1 else ""))
+        # no time signature read in this system and none known (or only one
+        # inferred from earlier systems and not yet settled): the bars of
+        # the page choose one meter together (_decide_meter). A time
+        # signature read here always wins; without one the meter does not change.
+        # One no bar starts with (a head read where its digits stand, before
+        # it) sets no meter: the bars choose. Regression: OLiMPiC dev, a 9/8
+        # beside a head misread on its digits left the system with no meter
+        self.meter_open = meter_open
+        if self.meter_open:
+            self._decide_meter(measures, res)
+        elif not read_ts and state.get("meter_inferred"):
+            res.time_inferred = True
+        res.meter_open = self.meter_open
         self._settle_meters(measures, res)
+        self._meter_search = False
         # graces: attach to principals; MusicXML beam tags per beam group
         for m in measures:
             self._attach_graces(m)
@@ -2430,14 +2626,29 @@ class Assembler:
             if m.cur_time:
                 tm = tuple(m.cur_time)
         x_end = measures[-1].x1 if measures else -1e9
+        courtesy = False
         for (xt, t, sym, xe, sure, cands) in self.time_changes:
             if t is not None and xt >= x_end - 0.5 * self.il:
-                tm, tsym = t, sym
-        self.state_out = {"clefs": last_clefs, "fifths": fx, "time": tm, "time_symbol": tsym,
+                tm, tsym, courtesy = t, sym, True
+        # how the meter at the end is known: read (no pooled evidence), or
+        # inferred (with the evidence so far, settled or not)
+        if read_ts or courtesy:
+            meter = {"meter_inferred": False, "meter_pool": None, "meter_beam": None, "meter_settled": False}
+        elif self.meter_open:
+            meter = {"meter_inferred": True, "meter_pool": self.meter_pool_out, "meter_beam": self.meter_beam_out,
+                     "meter_settled": self.meter_settled_out}
+        else:
+            meter = {k: state.get(k) for k in ("meter_inferred", "meter_pool", "meter_beam", "meter_settled")}
+        # where each staff's clef at the end comes from (a clef read anywhere
+        # on it settles it)
+        res.clef_src = [self.clef_src[s] for s in range(self.n)]
+        res.clef_seen = [bool(self.clef_list.get(s)) for s in range(self.n)]
+        clef_src = ["printed" if res.clef_seen[s] else res.clef_src[s] for s in range(self.n)]
+        self.state_out = {"clefs": last_clefs, "clef_src": clef_src, "fifths": fx, "time": tm, "time_symbol": tsym,
                           "ties": ties_out, "ottava": self.ottava_out,
                           "ending": getattr(self, "ending_out", None),
                           "meters": getattr(self, "meters_out", []),
-                          "meter_unsure": getattr(self, "meter_unsure_out", False)}
+                          "meter_unsure": getattr(self, "meter_unsure_out", False), **meter}
         return res
 
     def clef_score_at(self, s, x):
@@ -2584,6 +2795,7 @@ class Assembler:
             m.nominal = F(4 * t[0], t[1]) if t else None
             m.cur_time = tuple(t) if t else None
             m.events = list(m.all_events)
+            m.pickup = False
             self._solve_measure(m, k, len(measures), res)
             cost += m.cost
         return cost
@@ -2614,80 +2826,153 @@ class Assembler:
             return (e, 8)
         return (e // 2, 4)
 
-    def _meter_options(self, measures, res):
-        """The meters to try for a system that prints none and carries none:
-        the one its bars' free lengths vote for (_infer_meter), the other
-        lengths some of them read, and, where beam groups could be unmarked
-        tuplets, the meter two thirds as long (triplets read as straight
-        eighths make a 3/4 bar 9/8, a 4/4 bar 6/4); besides the vote, only
-        common meters. [] when the bars do not agree on a length."""
-        t0 = self._infer_meter(measures, res)
-        if not t0:
-            return []
-        opts = [t0]
-        L0 = F(4 * t0[0], t0[1])
+    def _decide_meter(self, measures, res):
+        """No time signature here and no meter known (a page from the middle
+        of a piece): one meter for the page, from all its bars. Each bar is
+        read freely, then in the likeliest meters (ranked by the lengths the
+        bars read freely; METER_EXACT of them, the page's leader so far, 4/4
+        and the lengths bars read freely solved bar by bar, the rest
+        estimated: a bar shorter than the meter costs what the solver charges
+        a short bar there -- some for a last bar --, a longer one what an
+        overfull bar costs; with unmarked tuplets possible, also the meters
+        two thirds as long of the likeliest). What a meter's bars cost beyond
+        their free readings adds up over the systems of the page (state
+        "meter_pool"); a bar costs at most METER_BAR_CAP in any meter (a bar
+        misread whatever the meter: one whose free reading already costs much
+        says little against a meter). Systems no time signature separates
+        share one meter: the one that costs least with its prior, which
+        depends on the beaming (meter_prior: beam groups a dotted quarter
+        long make compound meters likelier). A time signature seen whose
+        digits went unread leaves the meters its digits could read as
+        (TS_CAND_MISS for any other). Simple or compound (3/4 or 6/8, 6/4 or
+        12/8) by the beaming. A meter leading by METER_SETTLE is settled: later systems
+        take it as known. Systems read before the evidence settled may have
+        taken another: reader.read_images reads them again in the page's meter."""
+        n = len(measures)
+        # each bar's readings so far, by meter (the first pass read them in
+        # the meter carried in, None: freely): a bar is never solved twice
+        # in one meter -- its reading there is put back
+        last = {mi: (tuple(m.cur_time) if m.cur_time else None) for mi, m in enumerate(measures)}
+        kept = {(mi, last[mi]): _bar_state(m) for mi, m in enumerate(measures)}
 
-        def add(L, vocab=()):
-            t = self._meter_of(L, [], vocab)
-            if t in COMMON_METERS and F(4 * t[0], t[1]) != L0 and t not in opts and len(opts) < 3:
-                opts.append(t)
+        def solve(mi, t):
+            t = tuple(t) if t else None
+            if last[mi] != t:
+                if (mi, t) in kept:
+                    _bar_restore(measures[mi], kept[mi, t])
+                else:
+                    self._solve_span(measures, [mi], res, t)
+                    kept[mi, t] = _bar_state(measures[mi])
+                last[mi] = t
+            return measures[mi].cost
+        free = []
+        for mi, m in enumerate(measures):
+            solve(mi, None)
+            useful = m.status != "unsolved" and bool(m.length) and any(not e.measure_rest for e in m.events)
+            free.append((F(m.length) if useful else None, m.cost))
+        b3, b2 = self._beam_counts(measures)
+        pb = self.state.get("meter_beam") or (0, 0)
+        b3, b2 = b3 + pb[0], b2 + pb[1]
+        compound = b3 > b2
+        prior = meter_prior(b3, b2)
+        pool = {F(a, b): c for a, b, c in (self.state.get("meter_pool") or [])}
+        # a time signature seen on this system whose digits went unread: the
+        # meters its digits could read as (the net's weaker digit readings)
+        x_end = measures[-1].x1 if measures else 1e9
+        cands = {tuple(c) for (xt, t, sym, xe, sure, cs) in self.time_changes
+                 if t is None and xt < x_end - 0.5 * self.il for c in cs}
+        cand_L = {F(4 * a, b) for a, b in cands} & set(METER_PRIOR)
+        pen = {L: TS_CAND_MISS if cand_L and L not in cand_L else 0.0 for L in METER_PRIOR}
+        w = _costs.weights()
+        approx, est = {}, {}
+        for L in METER_PRIOR:
+            for mi, (Lf, cf) in enumerate(free):
+                if Lf is None or Lf == L:
+                    continue
+                c = w[self._short_kind(measures[mi], mi, n, res)] if Lf < L else w["overfull"]
+                est[L, mi] = min(cf + c, METER_BAR_CAP) - min(cf, METER_BAR_CAP)
+            approx[L] = sum(est.get((L, mi), 0.0) for mi in range(n)) + pen[L]
+        # solved bar by bar: the likeliest by the estimate, the page's leader
+        # so far, the commonest meter and the lengths the bars read freely
+        # (a bar longer than a meter may still read in it at a small cost: the
+        # estimate cannot tell), and where beam groups could be unmarked
+        # tuplets, the meters two thirds as long (triplets read as straight
+        # eighths make a 3/4 bar 9/8, a 4/4 bar 6/4)
+        from collections import Counter
+        rank = sorted(METER_PRIOR, key=lambda L: (pool.get(L, 0.0) + approx[L] + prior[L], L != 4))
+        lead0 = min(METER_PRIOR, key=lambda L: (pool[L] + prior[L], L != 4)) if pool else rank[0]
+        read = Counter(Lf for Lf, _ in free if Lf in METER_PRIOR)
+        todo = rank[:METER_EXACT] + [lead0, F(4)] + [L for L, _ in read.most_common(METER_EXACT + 1)]
+        todo += sorted(cand_L)
         if getattr(self, "_utup_seen", False):
-            add(L0 * F(2, 3))
-        for L, _ in self._free_lengths(measures, res).most_common():
-            if 1 <= L <= 8:
-                add(L)
-        return opts
+            todo += [L * F(2, 3) for L in rank[:METER_EXACT] if L * F(2, 3) in METER_PRIOR]
+        todo = list(dict.fromkeys(todo))
+        # A bar read freely at a meter's length costs nothing more in it. A
+        # bar's cost beyond its free reading is never negative, so a meter
+        # whose bars so far already cost more than the best one's in all
+        # (with its prior and the page's pool) cannot win: the rest of its
+        # bars keep their estimates.
+        this = dict(approx)
+        top = None
+        for L in todo:
+            t = self._meter_from(L, compound, cands)
+            base = pool.get(L, 0.0) + prior[L]
+            tot, cut = pen[L], False
+            bars = [mi for mi, (Lf, _) in enumerate(free) if Lf is not None and Lf != L]
+            for k, mi in enumerate(bars):
+                if top is not None and base + tot > top:
+                    tot += sum(est.get((L, j), 0.0) for j in bars[k:])
+                    cut = True
+                    break
+                tot += max(0.0, min(solve(mi, t), METER_BAR_CAP) - min(free[mi][1], METER_BAR_CAP))
+            this[L] = tot
+            if not cut and (top is None or base + tot < top):
+                top = base + tot
+        for L in METER_PRIOR:
+            pool[L] = pool.get(L, 0.0) + this[L]
+        tot = sorted((pool[L] + prior[L], L != 4, L) for L in METER_PRIOR)
+        best, lead = tot[0][2], tot[1][0] - tot[0][0]
+        t = self._meter_from(best, compound, cands)
+        for mi in range(n):
+            solve(mi, t)
+        res.time, res.time_symbol, res.time_inferred = t, None, True
+        t2 = self._meter_from(tot[1][2], compound, cands)
+        res.log.append(f"no time signature{' read' if cands else ''}: the bars read best in {t[0]}/{t[1]} "
+                       f"(lead {lead:.1f} over {t2[0]}/{t2[1]}; beam groups {b3} compound, {b2} simple)")
+        self.meter_pool_out = [[L.numerator, L.denominator, round(c, 3)] for L, c in sorted(pool.items())]
+        self.meter_beam_out = [b3, b2]
+        self.meter_settled_out = lead >= METER_SETTLE
 
-    def _free_lengths(self, measures, res):
-        from collections import Counter
-        cnt = Counter()
-        for mi, m in enumerate(measures):
-            if m.status == "unsolved" or m.length is None or not m.events:
-                continue
-            if mi == 0 and not self.state.get("seen") and res.printed_time and len(measures) > 1:
-                continue
-            cnt[F(m.length)] += 1
-        return cnt
+    @staticmethod
+    def _meter_from(L, compound, cands):
+        """The time signature of bars L quarters long: one the unread digits
+        could read as, if any has that length (by the beaming if two do),
+        else simple or compound by the beaming."""
+        mine = sorted(c for c in cands if F(4 * c[0], c[1]) == L)
+        if len(mine) == 1:
+            return mine[0]
+        t = meter_for(L, compound)
+        return t if not mine or t in mine else mine[0]
 
-    def _infer_meter(self, measures, res=None):
-        """(num, den) from the lengths the bars of the system read freely, or
-        None. The first bar of a piece (a system printing its time
-        signature) may be a pickup."""
-        from collections import Counter
-        lens = []
-        for mi, m in enumerate(measures):
-            if m.status == "unsolved" or m.length is None or not m.events:
-                continue
-            if mi == 0 and not self.state.get("seen") and len(measures) > 1 and (res is None or res.printed_time):
-                continue
-            L = F(m.length)
-            if 1 <= L <= 8 and (2 * L).denominator == 1:
-                lens.append((L, m.cost))
-        if not lens:
-            return None
-        cnt = Counter(L for L, _ in lens)
-        best = max(cnt, key=lambda L: (cnt[L], -sum(c for L2, c in lens if L2 == L), L))
-        if 2 * cnt[best] < len(lens) and len(lens) > 2:
-            return None
-        if best.denominator == 2:
-            return (int(2 * best), 8)
-        L = int(best)
-        if L in (3, 6) and self._compound_beaming(measures):
-            return (2 * L, 8)
-        return (L, 4)
-
-    def _compound_beaming(self, measures):
-        """Eighth-note beam groups mostly of 3: a compound meter."""
-        from collections import Counter
-        sizes = Counter()
+    @staticmethod
+    def _beam_counts(measures):
+        """Beam groups as long as a compound meter's beat or two (3/2 or 3
+        quarters: three eighths, six 16ths, a dotted eighth, a 16th and an
+        eighth), and as a simple meter's one or two (1 or 2 quarters), by
+        their notes' beams and dots; groups with a tuplet are left out."""
+        b3 = b2 = 0
         for m in measures:
             groups = {}
             for e in m.events:
-                if e.kind == "chord" and e.beam_group is not None and e.beams == 1 and not e.tuplet:
+                if e.kind == "chord" and e.beam_group is not None and not e.grace:
                     groups.setdefault(e.beam_group, []).append(e)
             for g in groups.values():
-                sizes[len(g)] += 1
-        return sizes[3] + sizes[6] > sizes[2] + sizes[4]
+                if len(g) < 2 or any(e.tuplet or e.tuplet_hint is not None or e.beams < 1 for e in g):
+                    continue
+                tot = sum(F(1, 2 ** e.beams) * (2 - F(1, 2 ** e.dots)) for e in g)
+                b3 += tot in (F(3, 2), F(3))
+                b2 += tot in (F(1), F(2))
+        return b3, b2
 
     def _first_x_in(self, x0, x1):
         xs = [h.x0 for h in self.heads if x0 < h.x < x1] + [r["x0"] for r in self.rest_objs if x0 < r["x"] < x1]
@@ -3046,6 +3331,19 @@ class Assembler:
                 last.ending = (str(num), False, stop)
 
     # ------------------------------------------------------------------ voices + solving
+    def _short_kind(self, m, mi, n_meas, res):
+        """The solver's charge for a bar shorter than its meter: a pickup
+        only opens a piece, and a piece's first system prints its time
+        signature (a system read alone that prints none is from inside a
+        piece: its first bar is a whole bar); a bar at a system's end, a
+        repeat or a double bar may be short (a final bar, a bar split by a
+        repeat)."""
+        if mi == 0 and not self.state.get("seen") and res.printed_time:
+            return "short_pickup"
+        if mi == n_meas - 1 or m.rep_start or m.rep_end or m.right_bar in ("light-light", "light-heavy"):
+            return "short_edge"
+        return "short"
+
     def _solve_measure(self, m, mi, n_meas, res):
         il = self.il
         evs = m.events
@@ -3069,21 +3367,23 @@ class Assembler:
                         e.measure_rest = True
         solvable = [e for e in evs if not e.measure_rest]
         L_nom = m.nominal
-        # short-bar allowance: a pickup only opens a piece, and a piece's first
-        # system prints its time signature (a system read alone that prints
-        # none is from inside a piece: its first bar is a whole bar)
-        first_piece = (mi == 0 and not self.state.get("seen") and res.printed_time)
-        last_sys = (mi == n_meas - 1)
-        short_kind = "short_pickup" if first_piece else "short_edge" if (
-            last_sys or m.rep_start or m.rep_end or m.right_bar in ("light-light", "light-heavy")) else "short"
+        # short-bar allowance (a pickup, a final bar)
+        short_kind = self._short_kind(m, mi, n_meas, res)
         Lt = rhythm.ticks(L_nom) if L_nom else None
         # what re-solving the bar needs (another reading of its voices, forced
         # decoding, longer N-best lists: see solve_attempt)
         ctx = m.solve_ctx = {"solvable": solvable, "Lt": Lt, "short_kind": short_kind, "beat": self._beat_ticks(m)}
+        # a reading a meter is chosen by (the bar read freely or in each
+        # candidate meter, _decide_meter / _settle_meters) gets the full
+        # search: no bar budget, widened above WIDEN_AT_METER (a reading a
+        # few points too costly there picks the wrong meter for every bar)
+        meter = getattr(self, "_meter_search", False)
+        budget = float("inf") if meter else BAR_WORK
+        ctx["widen_at"] = rhythm.WIDEN_AT_METER if meter else rhythm.WIDEN_AT
         w = _costs.weights()
 
-        def attempt(split, flip=frozenset()):
-            return self.solve_attempt(m, split, flip)
+        def attempt(split, flip=frozenset(), cross=()):
+            return self.solve_attempt(m, split, flip, cross)
 
         sols, sev, groups = attempt(())
         best_split = ()
@@ -3091,8 +3391,11 @@ class Assembler:
         # late, after a hidden rest) reads as one voice; when that reading
         # needs changes, try the staff as an up-stem and a down-stem voice.
         cost0 = sols[0].cost if sols else 1e9
+        spent = ctx.setdefault("spent", {})
         if cost0 > w["split"] + w["late"]:
             for st in self._splittable(m):
+                if spent.get("work", 0) > budget:
+                    break
                 sols2, sev2, groups2 = attempt((st,))
                 if sols2:
                     if sols2[0].cost < cost0 - 1e-9:
@@ -3112,6 +3415,8 @@ class Assembler:
             while todo and cost0 > 1e-9:
                 found = None
                 for k in todo:
+                    if spent.get("work", 0) > budget:
+                        break
                     fl = best_flip | {k}
                     sols2, sev2, groups2 = attempt(best_split, fl)
                     if sols2 and sols2[0].cost < cost0 - 0.5 and (found is None or sols2[0].cost < found[0]):
@@ -3121,15 +3426,44 @@ class Assembler:
                 cost0, k, sols, sev, groups = found
                 best_flip = best_flip | {k}
                 todo.remove(k)
-        ctx["chosen"] = (best_split, best_flip)
-        if sev and (not sols or sols[0].cost > rhythm.WIDEN_AT):
+        # a voice crossing the staves: a voice ending early while the other
+        # staff's notes go on right of it may continue there (moving the
+        # first one, two, three groups of them into it)
+        best_cross = ()
+        ctx["crosses"] = []
+        if cost0 > 1.0:
+            for anchor, units, kind in self._cross_candidates(m, sols[0] if sols else None, sev, best_split,
+                                                              best_flip):
+                for k in range(1, len(units) + 1):
+                    if spent.get("work", 0) > budget:
+                        break
+                    cr = ((anchor, frozenset(id(e) for u in units[:k] for e in u)),)
+                    ctx["crosses"].append(cr)
+                    sols2, sev2, groups2 = attempt(best_split, best_flip, cr)
+                    # (moving notes between voices leaves the bar as long:
+                    # a longer one has them played one after another.
+                    # Regression: OLiMPiC dev, a bar of unread meter whose
+                    # treble went after the bass's half note, 4/4 read as 5)
+                    # (and one that times every note as before only names
+                    # the voices differently: the plain reading stays)
+                    # (and a voice going on after it ended keeps its own
+                    # notes' times: one re-timed to make room took notes it
+                    # cannot hold. Regression: OLiMPiC dev, a stemless treble
+                    # head moved after three bass 16ths made them triplets)
+                    if sols2 and (not sols or sols2[0].cost < cost0 - 0.5 and sols2[0].length <= sols[0].length
+                                  and self._timing(sols2[0], sev2) != self._timing(sols[0], sev)
+                                  and (kind != "on" or self._keeps_own(sols[0], sev, sols2[0], sev2, anchor,
+                                                                       cr[0][1]))):
+                        sols, sev, groups, cost0, best_cross = sols2, sev2, groups2, sols2[0].cost, cr
+        ctx["chosen"] = (best_split, best_flip, best_cross)
+        if sev and (not sols or sols[0].cost > ctx["widen_at"]) and spent.get("work", 0) <= budget:
             # an expensive reading: search the chosen voice reading again with
             # a wider beam (only this one: widening every attempt made dense
             # piano systems five times slower to read)
-            wide = self.solve_attempt(m, best_split, best_flip, widen=True)
+            wide = self.solve_attempt(m, best_split, best_flip, best_cross, widen=True)
             if wide[0] and (not sols or wide[0][0].cost < sols[0].cost - 1e-9):
                 sols, sev, groups = wide
-        self._voice_chains(m, best_split, best_flip)
+        self._voice_chains(m, best_split, best_flip, best_cross)
         if sols:
             best = sols[0]
             self._apply(m, sev, best, groups)
@@ -3156,7 +3490,7 @@ class Assembler:
             m.length = L_nom
         if m.length is None or m.length == 0:
             m.length = L_nom or F(4)
-        if L_nom and m.length < L_nom and first_piece:
+        if L_nom and m.length < L_nom and short_kind == "short_pickup":
             m.pickup = True
         for e in evs:
             if e.measure_rest:
@@ -3165,30 +3499,39 @@ class Assembler:
                 e.cand = Cand(TYPE_DUR["whole"], 0, 0.0, "measure rest")
         self._number_voices(m)
 
-    def solve_attempt(self, m, split=(), flip=frozenset(), force=None, n_alt=N_SOLS, widen=False):
+    def solve_attempt(self, m, split=(), flip=frozenset(), cross=(), force=None, n_alt=N_SOLS, widen=False):
         """Solve bar m (after _solve_measure has set m.solve_ctx) with its
-        staves in `split` read as two voices and the guessed events in
-        `flip` put in the lower voice. force: {event index in the solver
+        staves in `split` read as two voices, the guessed events in `flip`
+        put in the lower voice and the events in `cross` moved into a voice
+        of the other staff (_voice_chains). force: {event index in the solver
         input: (onset, sounding ticks)} (rhythm.solve). widen: search an
         expensive bar again with a wider beam (rhythm.solve widen_at).
         Returns (solutions, solver events, groups); a split reading is charged
-        "split", one longer than the time signature "overfull". Leaves the
-        events' voice chains as this reading has them."""
+        "split", a voice across the staves "cross_staff", one longer than the
+        time signature "overfull". Leaves the events' voice chains as this
+        reading has them."""
         ctx = m.solve_ctx
         solvable, Lt = ctx["solvable"], ctx["Lt"]
         il = self.il
         w = _costs.weights()
-        chains = self._voice_chains(m, split, flip)
+        chains = self._voice_chains(m, split, flip, cross)
         sev, groups = self._solver_input(m, solvable, chains)
         if not sev:
             return [], sev, groups
-        kw = dict(chain_staff={e.chain: e.staff for e in solvable}, anchored=self._anchored(solvable),
-                  beat=ctx["beat"], n_alt=n_alt, force=force, widen_at=rhythm.WIDEN_AT if widen else None)
+        # the staves each voice runs on (a voice crossing them: both)
+        on = {}
+        for e in solvable:
+            on.setdefault(e.chain, set()).add(e.staff)
+        chain_staff = {c: (next(iter(s)) if len(s) == 1 else frozenset(s)) for c, s in on.items()}
+        kw = dict(chain_staff=chain_staff, anchored=self._anchored(solvable),
+                  beat=ctx["beat"], n_alt=n_alt, force=force, widen_at=ctx.get("widen_at", rhythm.WIDEN_AT) if widen else None,
+                  spent=ctx.setdefault("spent", {}))
 
         def charge(sols, name):
             for s_ in sols:
                 s_.cost += w[name]
-                s_.details.append({"overfull": "overfull", "split": "split voices"}[name])
+                s_.details.append({"overfull": "overfull", "split": "split voices",
+                                   "cross_staff": "voice across staves"}[name])
                 s_.features[name] = s_.features.get(name, 0) + 1
         sols = rhythm.solve(sev, len(chains), groups, Lt, il, short_kind=ctx["short_kind"], **kw)
         if sols and Lt is not None and sols[0].cost > w["overfull"]:
@@ -3205,7 +3548,159 @@ class Assembler:
             charge(sols, "overfull")
         if split:
             charge(sols, "split")
+        if cross:
+            charge(sols, "cross_staff")
         return sols, sev, groups
+
+    def _one_instrument(self, s, t):
+        """Staves s and t (numbered from 1, as events' are) are one
+        instrument's (a voice may cross between them): the two staves of a
+        two-staff system, or two staves next to
+        each other that one brace joins. Staves of a score for several
+        instruments (a bracket, or nothing found) are each its own: a voice
+        never crosses to another instrument. Regression: string quartet
+        pages, a violin's voice continued on the next violin's staff."""
+        if s == t:
+            return True
+        if abs(s - t) != 1:
+            return False
+        if self.n == 2:
+            return True
+        pairs = getattr(self, "_braced", None)
+        if pairs is None:
+            pairs = set()
+            st = self.sys.staves
+            for g in self.glyphs("brace", min_score=0.3):
+                cov = [k for k, x in enumerate(st)
+                       if g.y0 <= x.top + 0.5 * self.il and g.y1 >= x.bottom - 0.5 * self.il]
+                # (events' staves count from 1)
+                pairs.update(frozenset((a + 1, a + 2)) for a in cov if a + 1 in cov)
+            self._braced = pairs
+        return frozenset((s, t)) in pairs
+
+    @staticmethod
+    def _near(e1, e2, semis=12):
+        """Two events' nearest notes at most `semis` apart (events without
+        notes: True)."""
+        p1 = [n.midi for n in e1.notes] if e1.kind == "chord" else []
+        p2 = [n.midi for n in e2.notes] if e2.kind == "chord" else []
+        return not p1 or not p2 or min(abs(a - b) for a in p1 for b in p2) <= semis
+
+    @classmethod
+    def _keeps_own(cls, sol, sev, sol2, sev2, anchor, moved):
+        """Whether the voice of event `anchor` times its own events (not the
+        moved ones) in reading sol2 as in sol."""
+        ch = next((se.chain for se in sev if id(se.ev) == anchor), None)
+        own = [id(se.ev) for se in sev if se.chain == ch and id(se.ev) not in moved]
+        t1, t2 = cls._timing(sol, sev), cls._timing(sol2, sev2)
+        return all(t1.get(i) == t2.get(i) for i in own)
+
+    @staticmethod
+    def _timing(sol, sev):
+        """Each event's (onset, duration) in reading sol (dropped: None)."""
+        return {id(se.ev): (sol.onsets.get(se.idx), sol.durs.get(se.idx)) for se in sev}
+
+    def _cross_candidates(self, m, sol, sev, split, flip):
+        """Voices of bar m that may cross the staves, by its reading sol: a
+        voice ending before the bar does, while notes of another staff go on
+        right of its last one. Returns [(id of the voice's last event, [the
+        other staff's chords right of it in x order, a beam group as one],
+        "on")],
+        at most two voices, three groups each: moving the first k groups
+        into the voice is one reading to try. Then beam groups with notes on
+        both staves, each with the voice of its other staff (at most four
+        in all; "group"), and pairs of voices of different staves taking
+        turns (all of one moved into the other; "turns"). sol None (the bar has no reading):
+        only the candidates that need none. Regression: OLiMPiC dev,
+        triplets climbing from the bass staff into the treble read as two
+        voices, the treble's entering late in an overfull bar."""
+        il = self.il
+        chains = self._voice_chains(m, split, flip)
+        meta = self._chain_meta
+        when = {id(se.ev): se.idx for se in sev}
+        out = []
+        for k, (name, s, ch) in enumerate(meta if sol is not None else ()):
+            ends = []
+            for e in ch:
+                i = when.get(id(e))
+                if i is None or sol.choice.get(i, 0) is None or sol.choice.get(i, 0) < 0 or i not in sol.durs:
+                    continue
+                ends.append(sol.onsets.get(i, 0) + sol.durs[i])
+            if not ends or max(ends) >= sol.length or not any(e.kind == "chord" for e in ch):
+                continue
+            lastx = max(e.x for e in ch)
+            # (a beam group with notes on both staves, its home taken to be
+            # this voice's staff, counts as the other's)
+            other = {e.beam_group for c in chains for e in c if e.beam_group is not None and e.staff != s}
+            # (what sounds before the voice stops is no continuation of it.
+            # Regression: OLiMPiC dev, a treble dotted half set right of its
+            # chord moved after the bass's quarter)
+            end = max(ends)
+            right = [e for c in chains if c is not ch for e in c
+                     if (e.staff != s or e.beam_group in other) and e.kind == "chord" and not e.grace
+                     and self._one_instrument(s, e.staff)
+                     and e.x > lastx + 0.5 * il and sol.onsets.get(when.get(id(e)), end) >= end]
+            units, seen = [], set()
+            for e in sorted(right, key=lambda e: e.x):
+                if id(e) in seen:
+                    continue
+                if e.beam_group is not None:
+                    u = [o for o in right if o.beam_group == e.beam_group]
+                    if len(u) < sum(1 for c in chains for o in c if o.beam_group == e.beam_group):
+                        continue        # a group reaching left of the voice's end
+                else:
+                    u = [e]
+                seen.update(id(o) for o in u)
+                # one voice has one chord at an x: a group in the column of
+                # one taken before stays out (it is another voice's)
+                if any(abs(o.x - q.x) < 0.5 * il for v in units for q in v for o in u):
+                    continue
+                units.append(u)
+            # (a voice going on across the staves moves on by a small step: a
+            # leap of more than an octave to the other staff's notes is
+            # another voice. Regression: a treble melody note moved after a
+            # bass dotted half to fill a bar read in another meter, which
+            # then won the page's meter)
+            last = max(ch, key=lambda e: e.x)
+            if units and not self._near(last, min(units[0], key=lambda e: e.x)):
+                units = []
+            if units:
+                out.append((id(last), units[:3], "on"))
+        out = out[:2]
+        # a beam group with about as many notes on each staff, read in one
+        # staff's voice, may be the other's: it joins the voice of the other
+        # staff just left of it
+        for (name, s, ch), c in zip(meta, chains):
+            # (group ids are numbers or tuples: in a fixed order)
+            for g in sorted({e.beam_group for e in ch if e.beam_group is not None}, key=repr):
+                u = [e for e in ch if e.beam_group == g]
+                hs = [n.staff for e in u for n in e.notes]
+                cnt = {k: hs.count(k) for k in set(hs)}
+                if len(cnt) < 2 or 2 * min(cnt.values()) < max(cnt.values()):
+                    continue
+                x0 = min(e.x for e in u)
+                for s2 in sorted(set(cnt) - {s}):
+                    if not self._one_instrument(s, s2):
+                        continue
+                    left = [e for c2 in chains if c2 is not c for e in c2
+                            if e.staff == s2 and e.kind == "chord" and not e.grace and e.x < x0 - 0.3 * il]
+                    if left and len(out) < 4:
+                        out.append((id(max(left, key=lambda e: e.x)), [u], "group"))
+        # two voices of different staves taking turns, never in one column,
+        # may be one (a run going up and down between the staves, each part
+        # beamed on its own staff). Regression: OLiMPiC dev, 16ths rising
+        # from the bass under a kneed beam, going on in the treble, back in
+        # the bass a beat later: two voices, each with a gap, no reading
+        for i, (_, s1, c1) in enumerate(meta):
+            for _, s2, c2 in meta[i + 1:]:
+                if s1 == s2 or len(out) >= 5 or not self._one_instrument(s1, s2) \
+                        or any(abs(a.x - b.x) < 0.5 * il for a in c1 for b in c2):
+                    continue
+                side = [k for _, k in sorted([(e.x, 0) for e in c1] + [(e.x, 1) for e in c2])]
+                if sum(a != b for a, b in zip(side, side[1:])) >= 2:
+                    out.append((id(c1[0]), [list(c2)], "turns"))
+        self._voice_chains(m, split, flip)
+        return out
 
     def _bar_features(self, m, sols, sev=()):
         """What a bar's calibrated confidence is computed from (the solver's
@@ -3689,13 +4184,16 @@ class Assembler:
                     best = (d, run)
         return best[1] if best else None
 
-    def _voice_chains(self, m, force_split=(), flip=frozenset()):
+    def _voice_chains(self, m, force_split=(), flip=frozenset(), cross=()):
         """Assign every event of the measure to a voice chain; returns the list
         of chains (each a list of events in x order). Staves in force_split
         are split into an up-stem and a down-stem voice even when no column
         shows two voices at once (a voice that enters late). A stemless note
         or a mid-staff rest alone in its column goes to the upper voice by
-        guess (listed in self._vc_guess); those in flip go to the lower."""
+        guess (listed in self._vc_guess); those in flip go to the lower.
+        cross: [(id of an event, ids of events of another staff)]: those
+        events join the event's voice (a voice crossing the staves, see
+        _cross_candidates)."""
         il = self.il
         self._vc_guess = []
         evs = [e for e in m.events if not e.measure_rest]
@@ -3897,6 +4395,15 @@ class Assembler:
             for name, ch in (("upper", upper), ("lower", lower), ("third", third)):
                 if ch:
                     out.append((name, s, sorted(ch, key=lambda e: e.x)))
+        for anchor, moved in cross:
+            ka = next((k for k, (_, _, ch) in enumerate(out) if any(id(e) == anchor for e in ch)), None)
+            mv = [e for _, _, ch in out for e in ch if id(e) in moved]
+            if ka is None or not mv:
+                continue
+            out = [(name, s, [e for e in ch if id(e) not in moved]) for name, s, ch in out]
+            name, s, ch = out[ka]
+            out[ka] = (name, s, sorted(ch + mv, key=lambda e: e.x))
+            out = [t for t in out if t[2]]
         chains = []
         for k, (name, s, ch) in enumerate(out):
             for e in ch:

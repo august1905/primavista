@@ -227,19 +227,24 @@ def variants(a, m):
     """The voice readings of bar m the solver tries (split staves, guessed
     events flipped), the chosen one first."""
     ctx = m.solve_ctx
-    chosen = ctx.get("chosen", ((), frozenset()))
+    chosen = tuple(ctx.get("chosen", ((), frozenset(), ())))
+    chosen = chosen + ((),) * (3 - len(chosen))
     out = [chosen]
     a._voice_chains(m, ())
     splits = [()] + [(s,) for s in a._splittable(m)]
     for sp in splits:
-        if (sp, frozenset()) not in out:
-            out.append((sp, frozenset()))
+        if (sp, frozenset(), ()) not in out:
+            out.append((sp, frozenset(), ()))
         a._voice_chains(m, sp)
         for g in [id(e) for e in list(a._vc_guess)[:4]]:
-            v = (sp, frozenset({g}))
+            v = (sp, frozenset({g}), ())
             if v not in out:
                 out.append(v)
-    return out[:10]
+    for cr in ctx.get("crosses", []):
+        v = (chosen[0], chosen[1], cr)
+        if v not in out:
+            out.append(v)
+    return out[:12]
 
 
 WDUR_BEAMS = {"8": 1, "16": 2, "32": 3, "64": 4, "128": 5}

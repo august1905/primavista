@@ -1275,3 +1275,160 @@ def test_head_on_the_cut_edge_has_lost_its_stem_beyond_it():
     bass = [n for n in _notes(res, 0) if n[3] == 2]
     assert [n[2] for n in bass][0] == 43
     assert [n[1] for n in bass] == [F(1, 4)] * 8, bass
+
+
+def test_a_kneed_beam_across_the_staves_is_one_group():
+    """16ths beamed between the staves, the treble's notes stemmed down to
+    the beams and the bass staff's up: each side's stems end on the beam
+    farthest from their heads, two beams apart. They are one group (one
+    voice crossing the staves), not a bass 16th of its own and a treble
+    voice cut short. Regression: OLiMPiC dev, the last treble 16th read as
+    an 8th and its partner on the bass staff given to the bass voice."""
+    for vs in ([(1, "r/16 Ab4/16+knee [F4,C5]/16 C4@2/16 r/16 Ab4/16+knee [F4,C5]/16 C4@2/16"),
+                (2, "F3/8 r/8 D3/8 r/8")],
+               [(1, "C5/16+knee E5/16 G3@2/16 C4@2/16 C5/16+knee E5/16 G3@2/16 C4@2/16"), (2, "C3/2")]):
+        spec = _spec({"fifths": 0, "time": (2, 4), "measures": [{"voices": vs}] * 2})
+        res, truth, _ = _read(spec)
+        _assert_exact(res, truth)
+        groups = {}
+        for e in res.measures[0].events:
+            if e.kind == "chord" and e.beam_group is not None:
+                groups.setdefault(e.beam_group, set()).update(n.staff for n in e.notes)
+        assert len(groups) == 2 and all(st == {1, 2} for st in groups.values())
+
+
+def test_a_voice_crossing_the_staves_is_read_as_one_voice():
+    """A voice that moves to the other staff for a beat or a group (a run
+    down into the bass staff, a bass arpeggio reaching a note on the treble
+    staff) is one voice: read per staff, one staff's voice ends early and
+    the other's is overfull. Regression: OLiMPiC dev, triplets climbing
+    from the bass staff into the treble read as a second treble voice
+    entering late in an overfull bar. A crossing that times every note as
+    the plain reading does (the triplets here; a treble voice that stops,
+    the bass going on) is not read: it only names the voices differently."""
+    for time, vs, crossing in (
+            ((2, 4), [(1, "E5/16 C5/16 G4/16 E4/16 C4@2/16 G3@2/16 E3@2/16 C3@2/16"), (2, "C2/2")], True),
+            ((2, 4), [(1, "G5/2"), (2, "C3/8 G3/8 E4@1/8 G3/8")], True),
+            ((4, 4), [(1, "E5/2 D5/2"), (2, "C3/8 G3/8 E4@1/8 G3/8 B2/8 G3/8 D4/8 G3/8")], True),
+            ((4, 4), [(2, "Ab2/4 3( C3/8 Eb3/8 Ab3/8 ) 3( C4@1/8 Eb4@1/8 Ab4@1/8 ) "
+                          "3( C5@1/8 Eb5@1/8 Ab5@1/8 )")], False),
+            ((4, 4), [(1, "C5/2 s/2"), (2, "C3/4 E3/4 G3/4 C4/4")], False),
+            # a bass of its own under a treble run
+            ((4, 4), [(1, "E5/8 C5/8 G4/8 E4/8 C5/2"), (2, "C3/4 G2/4 C3/2")], False)):
+        spec = _spec({"fifths": 0, "time": time, "measures": [{"voices": vs}] * 2})
+        res, truth, _ = _read(spec)
+        _assert_exact(res, truth)
+        assert all((m.solve_ctx["chosen"][2] != ()) == crossing for m in res.measures), vs
+
+
+def test_notes_sounding_before_a_voice_stops_do_not_continue_it():
+    """A voice that ends early may continue on the other staff only with
+    notes that come after it, one per column. Regression: OLiMPiC dev, a
+    treble dotted half set right of its chord was moved after the bass's
+    quarter, and a treble voice and a second treble voice in one column
+    were moved after a bass half note one after the other (4/4 read as 5).
+    (The treble voices here sit within an octave of the bass: farther, no
+    note continues them at all.)"""
+    for vs in ([(1, "C4/2 s/2"), (2, "C3/4 E3/4 G3/4 C4/4")],
+               [(1, "C4/2 s/2"), (2, "C3/8 E3/8 G3/8 E3/8 C3/8 E3/8 G3/8 E3/8")],
+               [(1, "s/2 F#5/4 r/8 F#5/8"), (1, "E4/8 Bb4/8 Bb4/8 C#5/8 Eb4/8 F#4/8 F#4/8 Bb4/8"),
+                (2, "B1/2 s/2")]):
+        d = toy.engrave(_spec({"fifths": 0, "time": (4, 4), "measures": [{"voices": vs}] * 2}))
+        res, _, a = assemble.assemble(d)
+        seen = 0
+        for m in res.measures:
+            sols, sev, _ = a.solve_attempt(m)
+            when = {id(se.ev): se.idx for se in sev}
+            ends = {}
+            for se in sev:
+                if se.idx in sols[0].durs:
+                    ends[se.chain] = max(ends.get(se.chain, 0), sols[0].onsets[se.idx] + sols[0].durs[se.idx])
+            chain_of = {id(se.ev): se.chain for se in sev}
+            for anchor, units, _ in a._cross_candidates(m, sols[0], sev, (), frozenset()):
+                end = ends[chain_of[anchor]]
+                assert all(sols[0].onsets[when[id(e)]] >= end for u in units for e in u)
+                assert all(abs(e.x - o.x) >= 0.5 * a.il for i, u in enumerate(units) for v in units[i + 1:]
+                           for e in u for o in v)
+                seen += len(units)
+        assert seen or vs[0][1].startswith("s/2")
+
+
+def test_a_run_taking_turns_between_the_staves_is_one_voice():
+    """16ths rising from the bass staff under a kneed beam and going on in
+    the treble (beamed there on their own), then back in the bass: per
+    staff, two voices each with a gap, the treble's entering late. They take
+    turns, never in one column: one voice. Regression: OLiMPiC dev, such a
+    bar had no reading at all (and before kneed beams were one group, the
+    bass 16ths read as triplets)."""
+    for vs in ([(2, "Eb2/16+knee G2/16 B2/16 D4@1/16 F4@1/16 Bb4@1/16 Ab4@1/16 r/16 "
+                    "C2/16+knee F2/16 A2/16 Eb4@1/16 Ab4@1/16 Eb5@1/16 Db5@1/16 r/16"),
+                (2, "Eb2/4 Eb2/8. D2/16 C2/4 C2/8. D2/16")],
+               [(2, "C3/16+knee E3/16 G3/16 C4@1/16 E4@1/16 G4@1/16 C5@1/16 G4@1/16 "
+                    "C3/16+knee E3/16 G3/16 C4@1/16 E4@1/16 G4@1/16 C5@1/16 G4@1/16"), (2, "C2/2 C2/2")]):
+        spec = _spec({"fifths": 0, "time": (4, 4), "measures": [{"voices": vs}] * 2})
+        res, truth, _ = _read(spec)
+        _assert_exact(res, truth)
+        assert all(m.solve_ctx["chosen"][2] != () for m in res.measures)
+
+
+def test_cross_candidates_take_beam_groups_of_either_id_kind():
+    """Beam group ids are numbers, or (label, stem direction) for two
+    touching beams split by direction: the crossing candidates go through
+    them in a fixed order without comparing the two kinds. Regression: bench
+    0112 (a video line) failed to read."""
+    d = toy.engrave(_spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, "C5/8 D5/8 E5/8 F5/8"), (2, "C3/8 D3/8 E3/8 F3/8")]}] * 2}))
+    res, _, a = assemble.assemble(d)
+    m = res.measures[0]
+    chords = sorted([e for e in m.events if e.kind == "chord" and e.staff == 1], key=lambda e: e.x)
+    assert len(chords) == 4
+    for e in chords[2:]:
+        e.beam_group = (e.beam_group, e.stem)
+    a._cross_candidates(m, None, [], (), frozenset())
+
+
+def test_a_voice_does_not_go_on_by_a_leap_to_the_other_staff():
+    """A voice ending early goes on across the staves by a step (an octave at
+    most), not by a leap to the other staff's notes: those are another
+    voice. Regression: a treble note moved after a bass dotted half filled a
+    bar in a meter the page did not have (tests/test_consistency.py)."""
+    for treble, near in (("C4/2 s/2", True), ("C5/2 s/2", False), ("E6/2 s/2", False)):
+        d = toy.engrave(_spec({"fifths": 0, "time": (4, 4), "measures": [
+            {"voices": [(1, treble), (2, "C3/4 E3/4 G3/4 C4/4")]}] * 2}))
+        res, _, a = assemble.assemble(d)
+        for m in res.measures:
+            sols, sev, _ = a.solve_attempt(m)
+            kinds = [k for _, _, k in a._cross_candidates(m, sols[0] if sols else None, sev, (), frozenset())]
+            assert ("on" in kinds) == near, (treble, kinds)
+
+
+def test_a_voice_crosses_only_between_one_instruments_staves():
+    """A voice that ends early may go on on the staff next to it only where
+    both staves are one instrument's: the two staves of a two-staff system,
+    or two a brace joins. In a score for several instruments (a bracket, or
+    nothing found) each staff is its own player's. Regression: string
+    quartet pages, a violin's voice continued on the next violin's staff."""
+    from primavista.detections import Glyph
+    vs = [(1, "C4/2 s/2"), (2, "C3/4 E3/4 G3/4 C4/4"), (3, "C2/1")]
+    spec = _spec({"fifths": 0, "time": (4, 4), "staves": 3, "clefs": [("G", 2, 0), ("F", 4, 0), ("F", 4, 0)],
+                  "measures": [{"voices": vs}] * 2})
+
+    def crossing(d):
+        res, _, a = assemble.assemble(d)
+        n = 0
+        for m in res.measures:
+            sols, sev, _ = a.solve_attempt(m)
+            n += sum(len(u) for _, u, kind in a._cross_candidates(m, sols[0], sev, (), frozenset()) if kind == "on")
+        return n, a
+    d = toy.engrave(spec)
+    n, a = crossing(d)
+    assert n == 0
+    # a brace joining the first two staves: they are one instrument's
+    st = a.sys.staves
+    top, bot = st[0].top - 0.3 * a.il, st[1].bottom + 0.3 * a.il
+    d = toy.engrave(spec)
+    d.glyphs.append(Glyph("brace", st[0].x0 - a.il, (top + bot) / 2, a.il, bot - top, 0.9))
+    n, a = crossing(d)
+    assert n > 0
+    assert a._one_instrument(1, 2) and not a._one_instrument(2, 3)
+

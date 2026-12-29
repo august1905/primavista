@@ -139,12 +139,16 @@ def detect(gray, model, log=None, expect=None):
     return dets, system, tm
 
 
-def read_array(gray, model, state=None, log=None, expect=None, assembler=None):
+def read_array(gray, model, state=None, log=None, expect=None, assembler=None, keep=None):
     """One chunk image (uint8 gray) -> (SystemResult, new state, timing).
     expect: what the page step saw in this chunk ({"n_staves", "rows"}, see
     _from_page). assembler: a list to append the Assembler to (its links and
-    the bars' solver input, for diagnostics)."""
+    the bars' solver input, for diagnostics). keep: a dict to receive the
+    detections and staves ("dets", "system"), to assemble the system again
+    (read_images' revise)."""
     dets, system, tm = detect(gray, model, log, expect)
+    if keep is not None:
+        keep["dets"], keep["system"] = dets, system
     t = time.perf_counter()
     res, st, a = _assemble.assemble(dets, state=state, system=system)
     tm["assemble"] = time.perf_counter() - t
@@ -264,6 +268,125 @@ def placeholder(state, n_staves, reason, bars=1):
     return res
 
 
+# ----------------------------------------------------------------------------- guesses settled later
+# Some of what a system needs it may not show: a staff's clef the net did not
+# read (the first system of a page has no earlier one to take it from), the
+# meter of a page that prints none (chosen from the bars read so far). A later
+# system can settle it: the staff's clef read there (a staff keeps its clef
+# from system to system unless a clef is drawn), the meter all the page's
+# bars read best in. The systems read on such a guess are kept (their
+# detections: no second pass of the network) and assembled again once it is
+# settled, at most REVISE_WINDOW systems back.
+REVISE_WINDOW = 10
+
+
+def _guesses(res):
+    """Does this system rest on a guess a later one may settle?"""
+    return bool(getattr(res, "meter_open", False)) or "default" in (getattr(res, "clef_src", None) or [])
+
+
+def _still_open(window, st):
+    """Can a system still to come settle a guess of the window's systems?"""
+    if st.get("meter_inferred") and not st.get("meter_settled") and any(e["res"].meter_open for e in window):
+        return True
+    for i, e in enumerate(window):
+        for s, src in enumerate(e["res"].clef_src or []):
+            if src == "default" and not e["res"].clef_seen[s] and _clef_later(window, i, s) is None:
+                return True
+    return False
+
+
+def _clef_later(window, i, s):
+    """The clef staff s shows at the start of the first later system of the
+    window that reads one there, or whose key signature shows it ("keyed";
+    None: none does, or the staff changes clef first, or the systems' staves
+    differ)."""
+    n = len(window[i]["res"].clefs)
+    for e in window[i + 1:]:
+        r = e["res"]
+        if len(r.clefs) != n:
+            return None
+        if r.printed_clefs[s] or (r.clef_src or [None] * n)[s] == "keyed":
+            return tuple(r.clefs[s])
+        if r.clef_seen[s]:
+            return None          # a clef change inside the system: what came before is not shown
+    return None
+
+
+def _overrides(window, st):
+    """{window index: {"clefs": {staff: clef}, "time": (num, den)}}: what the
+    later systems settled for the systems read on a guess."""
+    out = {}
+    for i, e in enumerate(window):
+        r = e["res"]
+        for s, src in enumerate(r.clef_src or []):
+            if src != "default" or r.clef_seen[s]:
+                continue
+            c = _clef_later(window, i, s)
+            if c is not None and c != tuple(r.clefs[s]):
+                out.setdefault(i, {}).setdefault("clefs", {})[s] = c
+        if r.meter_open and r.time:
+            # the meter the evidence of the systems up to the next printed
+            # time signature (or the window's end) settled on
+            j = i
+            while j + 1 < len(window) and window[j + 1]["st_out"].get("meter_inferred"):
+                j += 1
+            last = window[j]["st_out"] if j + 1 < len(window) else st
+            t, _ = _assemble.pooled_meter(last)
+            if t is not None and tuple(t) != tuple(r.time):
+                out.setdefault(i, {})["time"] = (tuple(t), last.get("meter_pool"), last.get("meter_beam"))
+    return out
+
+
+def _apply(state, ov, n_staves):
+    st = _state_copy(state)
+    if "clefs" in ov:
+        clefs = (list(st.get("clefs") or []) + [None] * n_staves)[:n_staves]
+        src = (list(st.get("clef_src") or []) + ["default"] * n_staves)[:n_staves]
+        for s, c in ov["clefs"].items():
+            clefs[s], src[s] = list(c), "carried"
+        st["clefs"], st["clef_src"] = clefs, src
+    if "time" in ov:
+        t, pool, beam = ov["time"]
+        st.update({"time": list(t), "time_symbol": None, "meter_inferred": True, "meter_settled": True,
+                   "meter_pool": pool, "meter_beam": beam})
+    return st
+
+
+def _revise(window, st, out_dir, log):
+    """Assemble again the window's systems from the first whose guess a later
+    system settled, each from the state the one before now hands on; write
+    their outputs again. Returns the state after the window."""
+    ovs = _overrides(window, st)
+    if not ovs:
+        return st
+    i0 = min(ovs)
+    cur = None
+    for i in range(i0, len(window)):
+        e = window[i]
+        base = e["st_in"] if cur is None else cur
+        ov = ovs.get(i, {})
+        n = len(e["res"].clefs)
+        s_in = _apply(base, ov, n) if ov else _state_copy(base)
+        t = time.perf_counter()
+        res, cur, _ = _assemble.assemble(e["keep"]["dets"], state=s_in, system=e["keep"]["system"])
+        e["tm"]["assemble"] = e["tm"].get("assemble", 0.0) + time.perf_counter() - t
+        what = []
+        if "clefs" in ov:
+            what += [f"staff {s + 1} clef {c[0]}{c[1]}" for s, c in sorted(ov["clefs"].items())]
+        if "time" in ov:
+            what.append(f"meter {ov['time'][0][0]}/{ov['time'][0][1]}")
+        res.log.append("read again: " + (", ".join(what) if what else "after an earlier system was"))
+        for k in range(1, _assemble.N_READINGS + 1):     # the first reading's other readings
+            alt = os.path.join(out_dir, f"{e['stem']}.alt{k}.musicxml")
+            if os.path.exists(alt):
+                os.remove(alt)
+        write_outputs(res, out_dir, e["stem"], e["tm"], source=os.path.basename(e["path"]))
+        if what:
+            log(f"reader: {e['stem']}: read again ({', '.join(what)}, as a later system showed)")
+    return cur
+
+
 # ----------------------------------------------------------------------------- many chunks
 def read_images(images, out_dir, log=print, check=None, progress=None, state=None, model=None,
                 failures=None, placeholders=False, expect=None, readers=None):
@@ -292,26 +415,44 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
     out = {}
     n = len(images)
     t_all = time.perf_counter()
+    window = []                # systems read on a guess a later system may settle (_revise)
+
+    def close():
+        if window:
+            new = _revise(window, st, out_dir, log)
+            if new is not st:
+                st.clear()
+                st.update(new)
+            window.clear()
     for k, path in enumerate(images):
         if check:
             check()
         stem = os.path.splitext(os.path.basename(path))[0]
         t0 = time.perf_counter()
+        if readers[k] is not None:
+            close()
         try:
             gray = _dets.read_gray(path)
             if gray is None:
                 raise ValueError("cannot read the image")
+            st_in = _state_copy(st)
+            keep = {}
             if readers[k] is not None:
                 res, new_st, tm = readers[k].read(state=_state_copy(st), model=m, log=log)
             else:
                 res, new_st, tm = read_array(gray, m, state=_state_copy(st), log=log,
-                                             expect=expect[k] if expect else None)
+                                             expect=expect[k] if expect else None, keep=keep)
             t = time.perf_counter()
             xml = write_outputs(res, out_dir, stem, tm, source=os.path.basename(path))
             tm["write"] = time.perf_counter() - t
             st.clear()
             st.update(new_st)
             out[path] = [xml]
+            if keep and (window or _guesses(res)):
+                window.append({"path": path, "stem": stem, "st_in": st_in, "res": res, "keep": keep, "tm": tm,
+                               "st_out": _state_copy(new_st)})
+                if len(window) >= REVISE_WINDOW or not _still_open(window, st):
+                    close()
             unsure = sum(1 for mm in res.measures if mm.conf < 0.5)
             log(f"reader: {stem}: {len(res.measures)} bars"
                 + (f", {unsure} unsure" if unsure else "")
@@ -320,6 +461,7 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
         except Exception as e:     # one bad chunk never stops the others
             if type(e).__name__ in ("Cancelled", "KeyboardInterrupt"):
                 raise
+            close()
             why = f"{type(e).__name__}: {e}"
             log(f"reader: {stem} failed: {why}")
             if failures is not None:
@@ -342,6 +484,7 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
                 progress((k + 1) / max(1, n), stem)
             except Exception:
                 pass
+    close()
     if n > 1:
         log(f"reader: {n} chunks in {time.perf_counter() - t_all:.1f}s")
     return out

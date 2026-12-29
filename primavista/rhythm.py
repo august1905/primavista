@@ -37,7 +37,9 @@ from __future__ import annotations
 
 import bisect
 import math
+import threading
 import time
+from collections import OrderedDict
 from fractions import Fraction as F
 
 from . import costs as _costs
@@ -76,8 +78,17 @@ WORK_BUDGET = 150_000
 # a bar whose best reading costs more than WIDEN_AT (or has none) is searched
 # again with a WIDEN times wider beam (and work budget); the cheaper readings
 # of both are kept. Regression: bench 0075 (30 events: the beam of 96 lost
-# the true reading, cost 7.9, and returned one costing 17.9)
-WIDEN_AT = 4.0
+# the true reading, cost 7.9, and returned one costing 17.9). Only a very
+# poor reading gains from it: on every third bench line, of 76 wide
+# searches above 4 the 3 that found a cheaper reading all started above 25,
+# and the other 68 took four fifths of the time spent widening
+WIDEN_AT = 25.0
+# ... but a reading a meter is chosen by (assemble: a bar read freely or in
+# each candidate meter, its length and cost compared) is searched again
+# above WIDEN_AT_METER: a cost a few points too high there picks the wrong
+# meter for every bar. Regression: OLiMPiC dev, a 3/4 system whose first
+# bar's free reading, not widened, came out 5 quarters long: read in 5/4
+WIDEN_AT_METER = 4.0
 WIDEN = 4
 # room after two neighbours of a voice (log2 of the ratio): below SPACE_EQUAL
 # it counts as equal, above SPACE_ORDER as clearly more
@@ -141,17 +152,25 @@ class Solution:
 
 
 def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=96, per_key=3,
-          n_alt=3, chain_staff=None, anchored=None, max_len=None, time_budget=2.0, beat=None,
-          work_budget=WORK_BUDGET, short_kind="short", force=None, weights=None, widen_at=WIDEN_AT):
+          n_alt=3, chain_staff=None, anchored=None, max_len=None, time_budget=6.0, beat=None,
+          work_budget=WORK_BUDGET, short_kind="short", force=None, weights=None, widen_at=WIDEN_AT, spent=None):
     """See _solve; a bar read at a cost above widen_at (None: never) is
-    searched again with a wider beam."""
+    searched again with a wider beam, unless the first search kept every
+    state (the wider one would find the same readings). A search already
+    made with the same input is not made again (a bar's voice readings
+    often repeat one: _memo_solve). spent: a dict whose "work" counts the
+    search work done (states expanded, as _solve counts it)."""
     kw = dict(L_nom=L_nom, il=il, short_cost=short_cost, per_key=per_key, n_alt=n_alt, chain_staff=chain_staff,
               anchored=anchored, max_len=max_len, time_budget=time_budget, beat=beat, short_kind=short_kind,
               force=force, weights=weights)
-    out = _solve(events, n_chains, groups, beam=beam, work_budget=work_budget, **kw)
-    if widen_at is None or (out and out[0].cost <= widen_at):
+    out, pruned, work = _memo_solve(events, n_chains, groups, beam=beam, work_budget=work_budget, **kw)
+    if spent is not None:
+        spent["work"] = spent.get("work", 0) + work
+    if widen_at is None or (out and out[0].cost <= widen_at) or not pruned:
         return out
-    wide = _solve(events, n_chains, groups, beam=beam * WIDEN, work_budget=work_budget * WIDEN, **kw)
+    wide, _, work = _memo_solve(events, n_chains, groups, beam=beam * WIDEN, work_budget=work_budget * WIDEN, **kw)
+    if spent is not None:
+        spent["work"] = spent.get("work", 0) + work
     merged, seen = [], set()
     for sol in sorted(wide + out, key=lambda s_: s_.cost):
         sig = sol.signature()
@@ -161,17 +180,70 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=9
     return merged[:n_alt + 1]
 
 
+_MEMO = OrderedDict()
+_MEMO_N = 32
+_MEMO_LOCK = threading.Lock()
+
+
+def _items(d):
+    return None if d is None else tuple(sorted(d.items(), key=repr))
+
+
+def _memo_key(events, n_chains, groups, kw):
+    """Everything a search depends on, hashable."""
+    evs = tuple(sorted((e.idx, e.chain, e.x, tuple(e.cands), e.group, e.staff, e.is_rest, e.drop_cost, e.x_alt,
+                        tuple(tuple(f) for f in e.cfeat) if e.cfeat else None,
+                        tuple(e.drop_feat) if e.drop_feat else None) for e in events))
+    gs = tuple(sorted(((g, tuple((o.ratio, o.tuplet, o.cost, o.feat) for o in opts)) for g, opts in groups.items()),
+                      key=repr))
+    k2 = tuple((k, _items(v) if isinstance(v, dict) else v) for k, v in sorted(kw.items()) if k != "weights")
+    return evs, n_chains, gs, k2, _items(kw.get("weights") or _costs.weights())
+
+
+def _copy(sols):
+    return [Solution(s_.cost, dict(s_.onsets), dict(s_.durs), dict(s_.choice), dict(s_.ratios), s_.length,
+                     list(s_.details), dict(s_.features)) for s_ in sols]
+
+
+def _memo_solve(events, n_chains, groups, **kw):
+    """_solve, remembering the last _MEMO_N searches by their whole input:
+    (solutions (copies: callers charge them), whether the beam cut any
+    state, the work done (0 when remembered))."""
+    try:
+        key = _memo_key(events, n_chains, groups, kw)
+    except TypeError:            # something unhashable: just search
+        stats = {}
+        out = _solve(events, n_chains, groups, stats=stats, **kw)
+        return out, stats.get("pruned", True), stats.get("work", 0)
+    with _MEMO_LOCK:
+        hit = _MEMO.get(key)
+        if hit is not None:
+            _MEMO.move_to_end(key)
+    if hit is not None:
+        return _copy(hit[0]), hit[1], 0
+    stats = {}
+    out = _solve(events, n_chains, groups, stats=stats, **kw)
+    pruned = stats.get("pruned", False)
+    with _MEMO_LOCK:
+        _MEMO[key] = (_copy(out), pruned)
+        while len(_MEMO) > _MEMO_N:
+            _MEMO.popitem(last=False)
+    return out, pruned, stats.get("work", 0)
+
+
 def _solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=96, per_key=3,
-           n_alt=3, chain_staff=None, anchored=None, max_len=None, time_budget=2.0, beat=None,
-           work_budget=WORK_BUDGET, short_kind="short", force=None, weights=None):
+           n_alt=3, chain_staff=None, anchored=None, max_len=None, time_budget=6.0, beat=None,
+           work_budget=WORK_BUDGET, short_kind="short", force=None, weights=None, stats=None):
     """events: [SEvent] (any order); groups: {gid: [GroupOpt]}; L_nom: bar
     length in ticks or None (unknown). anchored[c]: chain c starts on the
     downbeat (else it may enter late). short_kind: the charge for a bar
     shorter than L_nom ("short", "short_pickup" or "short_edge"; short_cost
     overrides its weight). force: {event idx: (onset or None, sounding
     ticks or None, 0 = dropped)}: only readings that agree. weights: the
-    costs' weights (default: costs.weights()). Returns [Solution] best first
-    (empty if there are no events, or nothing satisfies force)."""
+    costs' weights (default: costs.weights()). stats: a dict, given
+    "pruned": True if the beam (or the work budget) cut a state within
+    reach of the best, "work" the work done. Returns [Solution] best first (empty if there are
+    no events, or nothing satisfies force)."""
     if not events:
         return []
     w = weights or _costs.weights()
@@ -408,16 +480,22 @@ def _solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=
                                 lst.sort(key=lambda s: s[0])
                                 del lst[per_key:]
         allst = [s for lst in new.values() for s in lst]
+        if stats is not None:
+            stats["work"] = work
         if not allst:
             return []
         allst.sort(key=lambda s: s[6])          # cost + lookahead
         best = allst[0][6]
+        if stats is not None and len(allst) > beam and allst[beam][6] <= best + 25.0:
+            stats["pruned"] = True
         states = [s[:6] for s in allst[:beam] if s[6] <= best + 25.0]
         # a very large bar: narrow the beam once its work passes the budget
         # (counted, not timed: the reading must not depend on the machine's
         # load); the clock only guards against a pathological case
         if (work > work_budget or time.perf_counter() - t_start > time_budget) and len(states) > 8:
             states = states[:8]
+            if stats is not None:
+                stats["pruned"] = True
     # ---- final: bar length and completeness
     finals = []
     W_EARLY, W_INCOMPLETE = w["early_end"], w["staff_incomplete"]
@@ -446,7 +524,9 @@ def _solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=
                 s = chain_staff.get(chain_ids[ci])
                 if s is None or cend is None:
                     continue
-                staves[s] = staves.get(s, False) or cend == Lb
+                # (a voice crossing the staves runs on each of them)
+                for s1 in (s if isinstance(s, frozenset) else (s,)):
+                    staves[s1] = staves.get(s1, False) or cend == Lb
             for s, okk in staves.items():
                 if not okk:
                     c += W_INCOMPLETE

@@ -22,7 +22,7 @@ def _fake_reader(monkeypatch, fail_at):
     seen = []
     calls = {"n": 0}
 
-    def fake(gray, model, state=None, log=None, expect=None):
+    def fake(gray, model, state=None, log=None, expect=None, keep=None):
         calls["n"] += 1
         seen.append(dict(state or {}))
         if calls["n"] in fail_at:

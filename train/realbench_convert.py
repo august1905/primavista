@@ -289,10 +289,21 @@ def explicit_key(root):
     return root
 
 
+def drop_hidden_times(root):
+    """A time signature written print-object="no" is the meter in force where
+    none is printed (Primavista writes one where the page shows none): LMX
+    encodes only printed ones, as OLiMPiC's truth does."""
+    for a in root.iter("attributes"):
+        for t in a.findall("time"):
+            if t.get("print-object") == "no":
+                a.remove(t)
+    return root
+
+
 def normalize(root):
     """Any reader's MusicXML of one piano system -> one part, two staves,
-    MuseScore voice numbers, an explicit key. `root` is changed in place
-    and returned."""
+    MuseScore voice numbers, an explicit key, no hidden time signature.
+    `root` is changed in place and returned."""
     _strip_ns(root)
     if root.tag == "score-timewise":
         raise ValueError("score-timewise MusicXML is not supported")
@@ -304,6 +315,7 @@ def normalize(root):
     relabel_voices(root)
     sort_chords(root)
     explicit_key(root)
+    drop_hidden_times(root)
     return root
 
 

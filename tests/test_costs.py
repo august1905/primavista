@@ -186,3 +186,82 @@ def test_a_tuplet_stacked_in_a_plain_voices_column_pays_the_column_charge():
     assert best.ratios.get(0) == 0 and best.onsets[4] == T // 2      # option 0: plain
     trip = rhythm.solve(evs, 2, groups, force={2: (0, T // 6), 3: (T // 6, T // 6), 4: (T // 3, T // 6)}, **kw)
     assert trip and trip[0].features.get("column", 0) >= 1 and not trip[0].features.get("column_tuplet")
+
+
+def test_a_repeated_search_is_remembered_and_copied():
+    """The same bar searched twice (a voice reading tried again, the forced
+    and N-best passes) is searched once: the second answer is the same,
+    costs no work, and is a copy the caller may change freely."""
+    res, a = _assembled()
+    m = res.measures[0]
+    _, sev, groups = a.solve_attempt(m, *m.solve_ctx.get("chosen", ((), frozenset())), n_alt=3)
+    args = dict(L_nom=rhythm.ticks(m.nominal), il=a.il, n_alt=3)
+    n_ch = len({e.chain for e in sev})
+    rhythm._MEMO.clear()
+    sp1 = {}
+    s1 = rhythm.solve(sev, n_ch, groups, spent=sp1, **args)
+    first = [(s.cost, dict(s.onsets), dict(s.durs)) for s in s1]
+    s1[0].onsets.clear()
+    s1[0].cost += 100.0
+    sp2 = {}
+    s2 = rhythm.solve(sev, n_ch, groups, spent=sp2, **args)
+    assert [(s.cost, s.onsets, s.durs) for s in s2] == first
+    assert sp1["work"] > 0 and sp2["work"] == 0
+    # in another meter (or none): searched again
+    for L in (rhythm.ticks(m.nominal) * 3 // 4, None):
+        sp4 = {}
+        rhythm.solve(sev, n_ch, groups, spent=sp4, **dict(args, L_nom=L))
+        assert sp4["work"] > 0
+    # other weights: searched again
+    sp3 = {}
+    rhythm.solve(sev, n_ch, groups, spent=sp3, weights=dict(costs.weights(), column=costs.weights()["column"] + 1), **args)
+    assert sp3["work"] > 0
+
+
+def test_a_search_the_beam_never_cut_is_not_widened():
+    """A poor reading the beam did not cause (no state within reach of the
+    best was cut) is not searched again wider: the answer would be the
+    same. One the beam did cut is."""
+    T = rhythm.TPQ
+    cands = [(T // 4, 0.0), (T // 2, 0.0), (T // 8, 0.0)]
+    evs = [rhythm.SEvent(i, 0, 100.0 + 30.0 * i, list(cands), None, 0, cfeat=[(), (), ()]) for i in range(4)]
+    for beam, cut in ((96, False), (2, True)):
+        spent = {}
+        for widen_at in (None, -1.0):
+            rhythm._MEMO.clear()
+            sp = spent.setdefault(widen_at, {})
+            rhythm.solve(evs, 1, {}, L_nom=T, il=10.0, n_alt=3, beam=beam, per_key=1, widen_at=widen_at, spent=sp)
+        assert (spent[-1.0]["work"] > spent[None]["work"]) == cut
+
+
+def test_a_bar_stops_trying_voice_readings_past_its_work_budget(monkeypatch):
+    """The voice readings a bar tries (splits, flipped guesses, a wider
+    search) share one work budget: past it the bar keeps the best reading
+    found so far."""
+    spec = {"fifths": 0, "time": (4, 4), "staves": 2, "clefs": [G, Fc], "measures": [
+        {"voices": [(1, "E5/1"), (1, "s/2 G4/4 F4/4"), (2, "C3/1")]}]}
+    rhythm._MEMO.clear()
+    res, _, _ = assemble.assemble(toy.engrave(spec))
+    full = res.measures[0].solve_ctx["spent"]["work"]
+    monkeypatch.setattr(assemble, "BAR_WORK", 0)
+    rhythm._MEMO.clear()
+    res2, _, _ = assemble.assemble(toy.engrave(spec))
+    m = res2.measures[0]
+    assert 0 < m.solve_ctx["spent"]["work"] < full
+    assert m.events and m.length == F(4)
+
+
+def test_readings_a_meter_is_chosen_by_get_the_full_search(monkeypatch):
+    """A bar read while the page's meter is being chosen (freely and in each
+    candidate meter) is not cut by the bar's work budget, and is searched
+    again wider above WIDEN_AT_METER: its length and cost decide the meter of
+    every bar. Once the meter is known, the budget holds."""
+    spec = {"fifths": 0, "time": (4, 4), "print_time": False, "staves": 2, "clefs": [G, Fc], "measures": [
+        {"voices": [(1, "E5/1"), (1, "s/2 G4/4 F4/4"), (2, "C3/1")]}]}
+    monkeypatch.setattr(assemble, "BAR_WORK", 0)
+    for state, cut in (({}, False), ({"time": (4, 4)}, True)):
+        rhythm._MEMO.clear()
+        res, _, a = assemble.assemble(toy.engrave(spec), state=dict(state))
+        m = res.measures[0]
+        assert m.solve_ctx["widen_at"] == (rhythm.WIDEN_AT if cut else rhythm.WIDEN_AT_METER)
+        assert not a._meter_search

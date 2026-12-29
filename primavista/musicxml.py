@@ -52,8 +52,13 @@ def _clef(attrs, number, clef):
         _el(c, "clef-octave-change", octv)
 
 
-def _time(attrs, time, symbol=None):
-    t = _el(attrs, "time", **({"symbol": symbol} if symbol else {}))
+def _time(attrs, time, symbol=None, hidden=False):
+    """A time signature; hidden: the meter in force where none is printed
+    (a system that does not repeat it, a page that starts mid-piece)."""
+    at = {"symbol": symbol} if symbol else {}
+    if hidden:
+        at["print-object"] = "no"
+    t = _el(attrs, "time", **at)
     _el(t, "beats", time[0])
     _el(t, "beat-type", time[1])
 
@@ -246,7 +251,7 @@ def build(res, title=None, software="primavista"):
                 _el(k, "fifths", key)
             tm = m.time or res.time
             if tm:
-                _time(A(), tm, m.time_symbol or res.time_symbol)
+                _time(A(), tm, m.time_symbol or res.time_symbol, hidden=not m.time)
             _el(A(), "staves", res.n_staves)
             for s in range(res.n_staves):
                 c = clefs_now[s] if s < len(clefs_now) and clefs_now[s] else ("G", 2, 0) if s == 0 else ("F", 4, 0)

@@ -44,6 +44,7 @@ HAND = {
     "short_edge": 2.5,       # a short bar at a repeat / end of the system
     # ---- assemble: voices and bar length
     "split": 1.0,            # a one-voice-looking staff read as two voices
+    "cross_staff": 1.0,      # a voice read across the staves (a staff's notes moved into the other's voice)
     "overfull": 15.0,        # a bar that only reads longer than its time signature
     # ---- assemble: dropping an event (a false detection)
     "drop": 4.0, "drop_s": 4.0,   # score < 0.9: 4 + 4 x score
@@ -79,7 +80,7 @@ HAND = {
 NAMES = list(HAND)
 # charges about where events sit and how long the bar is, not misreads of an event
 STRUCTURAL = {"column", "column_tuplet", "far_same", "near_same", "pushed", "late", "gap", "late_dist", "late_level", "early_end",
-              "staff_incomplete", "short", "short_pickup", "short_edge", "split", "overfull", "space_equal",
+              "staff_incomplete", "short", "short_pickup", "short_edge", "split", "cross_staff", "overfull", "space_equal",
               "space_order"}
 
 _active = None

@@ -223,8 +223,11 @@ class SystemResult:
     time_symbol: str | None = None
     printed_time: bool = False
     time_inferred: bool = False  # no time signature printed or carried: read from the bar lengths
+    meter_open: bool = False     # the meter was chosen here from the bars' evidence, not yet settled
     printed_key: bool = False
     printed_clefs: list = field(default_factory=list)
+    clef_src: list = field(default_factory=list)   # per staff: printed | carried | default (a guess)
+    clef_seen: list = field(default_factory=list)  # per staff: a clef read anywhere on it
     log: list = field(default_factory=list)
     texts: list = field(default_factory=list)       # text.py: the TextItems read
     bar_numbers: list = field(default_factory=list)  # text.py: printed bar numbers vs the count
