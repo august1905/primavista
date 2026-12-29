@@ -267,7 +267,32 @@ def clean(img, rng, mask=None):
     return img.copy(), np.zeros(img.shape, bool)
 
 
+# kinds beyond KINDS (not in random_kind's mix; ask for them by name):
+#   "oldprint"  a historical print scanned at 6-13 px (train/oldprint.py)
+#   "camera"    a phone photo's look, no geometry (camera.line_look)
+# both end like the reader's page step (flatten_light + whiten) and need the
+# primavista package importable
+EXTRA_KINDS = ("oldprint", "camera")
+
+
+def _oldprint(img, rng, mask=None):
+    import oldprint
+    out, _ = oldprint.oldprint(img, rng, mask)
+    return out, np.zeros(img.shape, bool)
+
+
+def _camera(img, rng, mask=None):
+    import camera
+    out, _ = camera.line_look(img, rng, mask)
+    return out, np.zeros(img.shape, bool)
+
+
+EXTRA = {"oldprint": _oldprint, "camera": _camera}
+
+
 def degrade(img, rng, kind, mask=None, lowres=0.0):
+    if kind in EXTRA:
+        return EXTRA[kind](img, rng, mask)
     if kind == "scan":
         return scan(img, rng, mask, lowres=lowres)
     return {"video": video, "clean": clean}[kind](img, rng, mask)

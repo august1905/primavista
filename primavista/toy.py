@@ -898,7 +898,7 @@ class Engraver:
             steps = [h["step"] for e in notes for h in e.heads]
             stem = "down" if max(steps) - 4 >= 4 - min(steps) else "up"
         else:
-            stem = max(set(votes), key=votes.count) if votes else "up"
+            stem = max(sorted(set(votes)), key=votes.count) if votes else "up"
         bid = id(es)
         for e in notes:
             if e.stem != stem:

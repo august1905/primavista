@@ -18,6 +18,12 @@ network; training needs an NVIDIA GPU (a laptop 4070 was used).
     python eval_reader.py --ckpt ../data/runs/r1/best.safetensors
     python eval_notes.py --bench <data>/bench_v2 --context   # notes and bars
     python scorecard.py --model FILE        # bench_v2 alone + in context, filed
+    python make_v3.py pool                  # data v3: licence-clean PDMX pool, once
+    python make_v3.py cycle --minutes 28    # one time-boxed chunk of train_v3 (resumable;
+                                            # --strata camera: a lane working on some strata only)
+    python mscore.py build --split val|train --minutes 28   # MuseScore lines from PDMX's PDFs
+    python domain_stats.py real|train|report   # real benchmark crops vs training lines
+    python contam.py scan|report|quarantine    # keep real-benchmark pieces out of PDMX-derived data
 
 Data goes to `data/` next to this folder, or to `$PRIMAVISTA_DATA`. Text fonts
 come from the Windows font folder, or `$PRIMAVISTA_FONTS`. The music fonts that
@@ -72,6 +78,11 @@ of a rare bit far below 0.5 (tuplet and ending bracket masks never fired);
 | `render.py` | draws a score with Verovio, with the place of every symbol |
 | `checks.py`, `repair.py` | check every sample, redraw bad ones |
 | `degrade.py` | makes clean images look like video frames or old prints |
+| `camera.py`, `warpgt.py` | phone photos of rendered pages; the truth moved through the reader's page step |
+| `oldprint.py` | historical prints scanned at 6-13 px (also a loader kind) |
+| `make_v3.py`, `domain_stats.py` | training data v3; measuring real images against training lines |
+| `mscore.py` | MuseScore-engraved lines from born-digital PDFs, labelled from their vectors |
+| `contam.py` | benchmark contamination: music shared with a real benchmark piece |
 | `reader_data.py`, `train_reader.py`, `eval_reader.py` | the network |
 | `eval_notes.py`, `scoring.py`, `musicxml_events.py` | score the finished music |
 | `eval_heads.py` | notehead attributes on the bench, network vs assembler |
@@ -96,6 +107,77 @@ grand-staff reductions), against 1 of 3,000 generated lines; in bench v1, 15
 of its 35 corpus lines (7 of them with a lost key signature).
 `corpus.carry_part_attributes` fixes new excerpts, and `checks.spelling_problems`
 now rejects any line whose truth pitches don't follow from what is drawn.
+
+## Data v3: what real users photograph and scan
+
+The detector reads rendered lines almost perfectly and real photos and old
+prints poorly, so `make_v3.py` adds three strata under `<data>/train_v3/`
+(and held-out `train_v3/val/<stratum>`), all licence-clean:
+
+* `camera`: a rendered page (or a close-up of 1-3 systems) photographed by
+  `camera.py`: a bent, curled or lifted sheet, a tilted and turned camera,
+  lens distortion, light falloff, shadows, glare, defocus that varies over the
+  frame, motion blur, sensor noise, the phone's denoising and sharpening,
+  JPEG, sometimes a messaging app's downscale (a low-quality profile, 25 %,
+  matches Camera-GrandStaff's soft, blocky look). The photo then goes through
+  `primavista.pages.prepare_page` exactly as a user's photo would, and
+  `warpgt.py` replays that step's geometry on coordinate maps, so every
+  system crop gets its truth (boxes, lines, notes, masks) moved with it: the
+  lines carry the residual curl and tilt the page step leaves.
+  No photo blurs a staff line past `camera.BLUR_CAP` (sigma 0.22 staff space,
+  Camera-GrandStaff's p99; past ~0.3 the five lines merge), and a crop whose
+  staff lines the page step whitened away is dropped; `make_v3.py audit
+  --move` moves older lines past either limit to `_excluded/camera_blur`.
+* `oldprint`: old-plate engraving options (thin staff lines and stems) and
+  `oldprint.py`: ink spread or thin print, faded and broken staff lines,
+  worn ink, yellowed textured stained paper, show-through, a 6-13 px scan
+  (sometimes bilevel), then the page step's resize, flatten_light and whiten.
+  Up to 4,000 of its lines are lines already rendered for `train/`
+  (generated music only) put through `oldprint.py` (jobs from 500,000 on):
+  ten times cheaper than rendering, same truth. Up to 2,000 more are
+  `mscore` lines (below) through the same look: old prints in MuseScore's
+  engraving too.
+* `engrave`: clean lines with wider layout variation, for the loader's usual
+  degradations.
+* `mscore` (`mscore.py`): a second engraving style. PDMX ships the PDF
+  MuseScore exported for part of its scores; for those in the pool below,
+  `primavista.vector_pdf` reads each page from its vectors (every glyph's class
+  and exact box from the music font's characters, the line masks from the
+  paths, the staff lines measured), and each system crop (the reader's own
+  crop box, 20 px per staff space) becomes a clean line. Only pages read
+  whole ("vector") are used; dynamics drawn in a text font, a tempo mark's
+  note and a chord symbol's flats get labels the reader leaves out; a crop
+  whose ink the labels do not explain (ink outside every mask and box above
+  1.2 %, or a blob over 0.35 staff spaces squared: titles cut by the crop,
+  glissandos) is dropped. Notes carry no attributes (boxes and masks only).
+
+Pre-degraded samples carry `"loader_mix": [0, 0, 1]` (video, scan, clean
+shares): the loader should not degrade them again. The `oldprint` and
+`camera` looks are also loader kinds (`degrade.degrade(img, rng, "oldprint")`,
+`"camera"`: the photo's look without moving anything), for every line.
+
+Music: `scoregen.py`, and PDMX's no-licence-conflict, deduplicated subset
+with one or two tracks (49,684 scores: 36,692 public-domain mark, 12,992
+CC0; each sample's json names its licence). Left out: every
+OpenScore Lieder score (OLiMPiC and Legato's test pages are Lieder songs),
+OLiMPiC's score ids, scores titled like a Lieder song, pop / film / game
+music, and the composers of GrandStaff's pieces (Camera-GrandStaff is a
+benchmark). music21's corpus is not used.
+
+Benchmark contamination (`contam.py`): the same piece in another engraving
+is still the benchmark's music. A fingerprint is 8 successive pitch
+intervals of a staff's highest or lowest line (it survives layout,
+transposition and voicing); fingerprints of OLiMPiC dev/test, GrandStaff
+test, Legato's Lieder and quartet pages and the Polish pages are looked up
+in every pool score, and a score sharing at least 4 rare ones (found in at
+most 25 pool scores) and 5 % of a benchmark piece's rare ones is excluded,
+as are GrandStaff composers named in any title field. `make_v3.py` and
+`mscore.py` skip excluded scores; `quarantine` moves lines already made
+from them out of the training folders. `check-folder` runs the same test
+on an older folder's corpus lines (the first training set's music21 lines
+include GrandStaff and quartet test pieces), `link-clean` makes a
+hard-linked copy without them, and `bench-items` lists the benchmark
+items involved, so scores can be given on clean items too.
 
 ## Evaluation sets
 

@@ -223,6 +223,12 @@ def _components(mask, min_area=2):
     return out, lab
 
 
+def _stem_majority(dirs):
+    """The stem direction most of dirs have; None if none or a tie."""
+    up, down = dirs.count("up"), dirs.count("down")
+    return "up" if up > down else "down" if down > up else None
+
+
 # ----------------------------------------------------------------------------- the assembler
 class Assembler:
     def __init__(self, dets, system=None, state=None, opts=None):
@@ -2706,7 +2712,9 @@ class Assembler:
         e = Event(kind="chord")
         e.grace = bool(c["small"])
         kinds = [h.kind for h in heads]
-        head = max(set(kinds), key=kinds.count)
+        # the commonest head kind; as many of two: the one read more surely
+        # (never a set's order, which changes from run to run)
+        head = max(sorted(set(kinds)), key=lambda k: (kinds.count(k), sum(h.g.score for h in heads if h.kind == k)))
         if s is not None:
             e.stem = s.dir
             e.stem_x = s.x
@@ -3785,7 +3793,14 @@ class Assembler:
             for u in us:
                 dirs = [e.stem for e in u if e.kind == "chord" and e.stem]
                 if dirs:
-                    d = max(set(dirs), key=dirs.count)
+                    d = _stem_majority(dirs)
+                    if d is None:
+                        # as many stems up as down (a beam across the
+                        # staves): the stems on the unit's own staff tell its
+                        # voice there, else its first chord's
+                        d = _stem_majority([e.stem for e in u if e.kind == "chord" and e.stem and e.staff == s])
+                    if d is None:
+                        d = min((e for e in u if e.kind == "chord" and e.stem), key=lambda e: e.x).stem
                     # Regression: OLiMPiC dev, a bass voice stemmed up under
                     # beamed 8ths stemmed up, read as one voice: notes dropped
                     if d == "up" and col_side(u, d) > 0:
