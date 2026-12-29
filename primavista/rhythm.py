@@ -81,8 +81,12 @@ WORK_BUDGET = 150_000
 # the true reading, cost 7.9, and returned one costing 17.9). Only a very
 # poor reading gains from it: on every third bench line, of 76 wide
 # searches above 4 the 3 that found a cheaper reading all started above 25,
-# and the other 68 took four fifths of the time spent widening
-WIDEN_AT = 25.0
+# and the other 68 took four fifths of the time spent widening. Dense bars
+# of a score for several instruments gain from 12 up (quartets_camera with
+# r1's detections: two pages read worse with 25, as before with 4, at 8 or
+# 12); with r3 held-out OLiMPiC dev and those pages read alike at 12 and
+# 25 (one system an edit better), at 1% more search work
+WIDEN_AT = 12.0
 # ... but a reading a meter is chosen by (assemble: a bar read freely or in
 # each candidate meter, its length and cost compared) is searched again
 # above WIDEN_AT_METER: a cost a few points too high there picks the wrong

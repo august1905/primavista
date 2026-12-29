@@ -1432,3 +1432,28 @@ def test_a_voice_crosses_only_between_one_instruments_staves():
     assert n > 0
     assert a._one_instrument(1, 2) and not a._one_instrument(2, 3)
 
+
+def test_stems_seen_in_part_reach_the_heads_they_stop_short_of():
+    """A chord's stem seen only from the beam to its upper note (the part
+    between far-apart notes lost on a light scan) runs on to the chord's
+    lower note in its column; a stem that stops just short of its head (a
+    gap of about an interline) is that head's. Regression: OLiMPiC dev, a
+    triplet's chord read as an 8th and a quarter, the group no triplet."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, "[G4,E5]/8+up C5/8+up D5/8+up F5/8+up"), (2, "C3/2")]}] * 2})
+    d0 = toy.engrave(spec)
+    il = d0.interline
+    stem = d0.masks["stem"].copy()
+    top = [g for g in d0.glyphs if g.cls == "notehead_black" and g.cy < stem.shape[0] / 2]
+    cols = sorted({round(g.cx) for g in top})
+    for b in range(2):
+        x = cols[b * 4]                     # the chord: its stem lost between E5 and G4
+        ys = sorted(g.cy for g in top if round(g.cx) == x)
+        stem[int(ys[0] + 0.3 * il):int(ys[1] + 0.6 * il), int(x - 1.2 * il):int(x + 1.2 * il)] = 0
+        x = cols[b * 4 + 1]                 # C5: its stem stops an interline short
+        y = next(g.cy for g in top if round(g.cx) == x)
+        stem[int(y - 1.0 * il):int(y + 0.6 * il), int(x - 1.2 * il):int(x + 1.2 * il)] = 0
+    d = _engrave_with(spec, stem=stem)
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    assert all(h.stems for h in a.heads if h.kind == "black")

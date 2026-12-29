@@ -355,6 +355,7 @@ class Assembler:
         self._heads()
         self._clefs_keys_times()
         self._attach_heads_to_stems()
+        self._stems_to_free_heads()
         self.cut_rows = sorted(set(self.cut_rows) | set(self._stem_cliffs()))
         self._beams()
         self._flags()
@@ -1302,6 +1303,76 @@ class Assembler:
                 seen.add(id(s))
                 seen.add(id(o))
                 break
+
+    def _stems_to_free_heads(self):
+        """Stems the net saw only in part reach the heads they stopped short of.
+        A chord's stem runs on through its column to a black head with no
+        stem up to 4 interlines beyond its head-end head, on the side heads
+        take on a stem of its direction (on a light scan the stem between a
+        chord's far-apart notes, through the staff lines, goes unseen); and a
+        stem with no head whose end stops just short of one (within 1.1
+        interlines of its centre; heads touching a stem's line are joined
+        within 0.6) is that head's. On 120 OLiMPiC dev systems (not held
+        out, r1's detections) the stem run on reached 66 heads: 55 of the 56
+        the truth places are in that chord; the 30 headless stem pieces
+        given a head all have a stem there in the truth. Regression: OLiMPiC
+        dev, a triplet's chord read as an 8th and a quarter, its group then
+        no triplet."""
+        il = self.il
+        tol = 0.35 * il
+        free = [h for h in self.heads if not h.stems and h.kind == "black" and not h.small]
+        if not free:
+            return
+        for s in self.stems:
+            if s.heads:
+                continue
+            best = None
+            for h in free:
+                if h.stems:
+                    continue
+                if h.y > s.y1 and abs(h.x1 - s.x) <= tol:        # an up stem above its head
+                    gap, d, side = h.y - s.y1, "up", "L"
+                elif h.y < s.y0 and abs(h.x0 - s.x) <= tol:      # a down stem below it
+                    gap, d, side = s.y0 - h.y, "down", "R"
+                else:
+                    continue
+                if gap <= 1.1 * il and (best is None or gap < best[0]):
+                    best = (gap, h, d, side)
+            if best is None:
+                continue
+            _, h, d, side = best
+            s.dir = d
+            s.heads.append((h, side))
+            h.stems.append((s, side))
+            if d == "up":
+                s.y1 = max(s.y1, h.y)
+            else:
+                s.y0 = min(s.y0, h.y)
+        for s in self.stems:
+            if not s.heads or s.dir not in ("up", "down"):
+                continue
+            staves = {o.staff for o, _ in s.heads}
+            while True:
+                ys = [o.y for o, _ in s.heads]
+                end = max(ys) if s.dir == "up" else min(ys)
+                best = None
+                for h in free:
+                    if h.stems or h.staff not in staves:
+                        continue
+                    dy = (h.y - end) if s.dir == "up" else (end - h.y)
+                    edge = h.x1 if s.dir == "up" else h.x0
+                    if 0.3 * il <= dy <= 4.0 * il and abs(edge - s.x) <= tol and (best is None or dy < best[0]):
+                        best = (dy, h)
+                if best is None:
+                    break
+                h = best[1]
+                side = "L" if s.dir == "up" else "R"
+                s.heads.append((h, side))
+                h.stems.append((s, side))
+                if s.dir == "up":
+                    s.y1 = max(s.y1, h.y)
+                else:
+                    s.y0 = min(s.y0, h.y)
 
     def _split_shared_stem_lines(self):
         """Two voices a unison (or the upper voice above) apart, heads offset so
