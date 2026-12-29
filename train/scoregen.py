@@ -198,6 +198,11 @@ DEFAULT_KNOBS = {
     "p_courtesy": 0.04,
     "p_double_acc": 0.08,
     "p_rare_clef": 0.04,
+    # finer knobs for failure-driven data (train_v2extra); the defaults keep every
+    # seed's score unchanged (a knob at its default draws no extra random number)
+    "p_ottava_low": 0.3,         # two or more staves: the ottava goes on the lowest staff (8vb/15mb)
+    "p_arpeggio_bar": 0.2,       # with arpeggios on: chance per bar and staff
+    "p_rare_clef_lh": 0.0,       # two staves: the lower staff gets an 8vb bass clef
     "measures": (8, 26),
     "meters": None,         # [(count, unit, sym, weight)] instead of METERS
 }
@@ -546,6 +551,8 @@ class Gen:
                 self.clefs = ["bass", "bass"]
             if f["rare_clef"] and rng.random() < 0.5:
                 self.clefs[0] = rng.choice(["alto", "treble8vb"])
+            if self.k["p_rare_clef_lh"] and rng.random() < self.k["p_rare_clef_lh"]:
+                self.clefs[1] = "bass8vb"
             self.roles = [self.rh_role(), self.lh_role()]
         else:
             if self.kind3 == "voice_piano":
@@ -658,7 +665,7 @@ class Gen:
                     self.meas_clef[s][i] = self.clefs[s]
         if self.f["ottava"] and n >= 3:
             s = 0 if self.n_staves < 3 else rng.choice([0, 1])
-            if self.n_staves >= 2 and rng.random() < 0.3:
+            if self.n_staves >= 2 and rng.random() < self.k["p_ottava_low"]:
                 s = self.n_staves - 1
             a = rng.randint(0, n - 2)
             b = min(n, a + rng.randint(1, 4))
@@ -1467,7 +1474,7 @@ class Gen:
                         ctrl.append(f'<mordent staff="{s + 1}" startid="#{e.id}" form="{rng.choice(["lower", "upper"])}"/>')
                     else:
                         ctrl.append(f'<turn staff="{s + 1}" startid="#{e.id}"/>')
-                if f["arpeggio"] and rng.random() < 0.2:
+                if f["arpeggio"] and rng.random() < self.k["p_arpeggio_bar"]:
                     chords = [e for e in evs if len(e.notes) >= 3]
                     if chords:
                         ctrl.append(f'<arpeg plist="#{rng.choice(chords).id}"/>')

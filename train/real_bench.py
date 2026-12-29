@@ -6,7 +6,8 @@ One command reads every set with the given model, scores it with each
 benchmark's own metric and writes <real_bench>/results/<run>/summary.json
 (plus every prediction and per-item score, so runs can be compared item by
 item). `--engine audiveris|homr|oemer` reads the same images with a baseline
-instead; `--report` merges all runs into results/scorecard.md.
+instead; `--engine seq --model <seq.safetensors> [--beam N]` with the sequence
+reader (primavista/seq); `--report` merges all runs into results/scorecard.md.
 
 <real_bench> (or $PRIMAVISTA_DATA/real_bench) holds:
   downloads/   the archives as downloaded (data/MANIFEST.md lists sources)
@@ -200,6 +201,52 @@ def run_primavista_item(job):
             logs = []
             n, total = cli.read_files([item["image"]], out_xml, staves=2, log=logs.append)
             rec.update({"systems_read": n, "systems_found": total})
+        rec["ok"] = True
+    except Exception as e:  # noqa: BLE001 - a failed item is recorded and scores as empty
+        rec["error"] = f"{type(e).__name__}: {e}"
+    rec["seconds"] = round(time.perf_counter() - t0, 3)
+    rec["cpu_seconds"] = round(time.process_time() - c0, 3)
+    return rec
+
+
+_SEQ = None
+
+
+def run_seq_item(job):
+    """Worker: read one item with the sequence model (primavista/seq), write
+    its MusicXML and its N best token readings (<id>.tokens.json, for fusion)."""
+    item, kind, out_xml, model_path, threads, beam, bar_penalty = job
+    t0, c0 = time.perf_counter(), time.process_time()
+    rec = {"id": item["id"], "ok": False}
+    try:
+        global _SEQ
+        import torch
+        from primavista.seq import model as seq_model, read as seq_read, tokens as T
+        if _SEQ is None:
+            torch.set_num_threads(threads)
+            _SEQ = seq_model.load(model_path, "cuda" if torch.cuda.is_available() else "cpu")
+        from primavista import detections, pages
+        gray = detections.read_gray(item["image"])
+        if gray is None:
+            raise ValueError("cannot read the image")
+        if kind == "system":
+            readings, info = seq_read.read_system_image(gray, _SEQ, beam, bar_penalty)
+            systems = [readings]
+            rec["crops"] = info["crops"]
+        else:
+            page = pages.prepare_page(pages.PageSource("page", gray), 2)
+            systems = seq_read.read_crops(page.crops(), _SEQ, beam, bar_penalty=bar_penalty)
+            rec["systems_read"] = len(systems)
+        toks = seq_read.join_systems([r[0][0] for r in systems])
+        errs = []
+        with open(out_xml, "w", encoding="utf-8") as f:
+            f.write(T.tokens_to_musicxml(toks, errs))
+        with open(out_xml[:-len(".musicxml")] + ".tokens.json", "w", encoding="utf-8") as f:
+            json.dump([[{"tokens": " ".join(t), "logp": lp} for t, lp in r] for r in systems], f)
+        rec["delinearizer_errors"] = len(errs)
+        rec["bars"] = toks.count("measure")
+        # systems whose best reading filled the decoder's length limit (runaway decoding)
+        rec["runaway_systems"] = sum(1 for r in systems if r and len(r[0][0]) >= _SEQ.cfg.max_len - 2)
         rec["ok"] = True
     except Exception as e:  # noqa: BLE001 - a failed item is recorded and scores as empty
         rec["error"] = f"{type(e).__name__}: {e}"
@@ -490,10 +537,12 @@ def read_set(engine, set_name, items, pred_dir, a, tools, log):
     log(f"{set_name}: {len(items)} items, {len(todo)} to read with {engine}")
     kind = SETS[set_name]["kind"]
     with open(rec_path, "a", encoding="utf-8") as rf:
-        if engine == "primavista":
-            jobs = [(it, kind, os.path.join(pred_dir, it["id"] + ".musicxml"), a.model, a.threads) for it in todo]
+        if engine in ("primavista", "seq"):
+            fn = run_primavista_item if engine == "primavista" else run_seq_item
+            jobs = [(it, kind, os.path.join(pred_dir, it["id"] + ".musicxml"), a.model, a.threads)
+                    + ((a.beam, a.bar_penalty) if engine == "seq" else ()) for it in todo]
             with ProcessPoolExecutor(max(1, a.workers)) as ex:
-                for k, rec in enumerate(ex.map(run_primavista_item, jobs, chunksize=1)):
+                for k, rec in enumerate(ex.map(fn, jobs, chunksize=1)):
                     done[rec["id"]] = rec
                     rf.write(json.dumps(rec) + "\n")
                     rf.flush()
@@ -540,7 +589,7 @@ def main():
     ap.add_argument("--model", help="ReaderNet safetensors (default: the shipped model)")
     ap.add_argument("--data", default=default_root(), help="the real_bench folder (default $PRIMAVISTA_DATA/real_bench)")
     ap.add_argument("--engine", default="primavista",
-                    choices=("primavista", "audiveris", "homr", "oemer", "truth", "corrupt"),
+                    choices=("primavista", "seq", "audiveris", "homr", "oemer", "truth", "corrupt"),
                     help="truth / corrupt: the truth MusicXML itself / a damaged copy, to check the scorers")
     ap.add_argument("--sets", default=DEFAULT_SETS, help=f"comma list of {', '.join(SETS)}")
     ap.add_argument("--limit", type=int, default=None, help="items per set (seeded sample; 0 = all; "
@@ -552,7 +601,11 @@ def main():
     ap.add_argument("--upscale-below", type=int, default=0, metavar="PX",
                     help="baselines only: enlarge 2x the images whose longer side is under PX pixels")
     ap.add_argument("--run", help="results folder name (default: engine + model hash)")
+    ap.add_argument("--results", help="where runs and the scorecard go (default <data>/results)")
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--beam", type=int, default=1, help="seq engine: beam width (N-best kept for fusion)")
+    ap.add_argument("--bar-penalty", type=float, default=0.0,
+                    help="seq engine, beam > 1: nats to close a bar shorter than the meter / the bar before")
     ap.add_argument("--threads", type=int, default=3, help="torch threads per Primavista worker")
     ap.add_argument("--tedn", type=int, default=0, help="also TEDn on this many systems per LMX set (slow)")
     ap.add_argument("--no-read", action="store_true", help="only score existing predictions")
@@ -565,7 +618,7 @@ def main():
         ap.error("--data (or $PRIMAVISTA_DATA) is needed")
     root = os.path.abspath(a.data)
     tools = os.path.join(root, "tools")
-    results = os.path.join(root, "results")
+    results = os.path.abspath(a.results) if a.results else os.path.join(root, "results")
     if a.report:
         print(write_scorecard(results))
         return
@@ -574,8 +627,12 @@ def main():
         a.model = os.path.abspath(a.model or reader.model_path() or "")
         if not os.path.isfile(a.model):
             ap.error("no model file")
-    model_tag = _sha(a.model) if a.engine == "primavista" else None
-    run = a.run or (f"primavista-{model_tag[:8]}" if model_tag else a.engine)
+    if a.engine == "seq":
+        a.model = os.path.abspath(a.model or "")
+        if not os.path.isfile(a.model):
+            ap.error("the seq engine needs --model (a primavista.seq safetensors file)")
+    model_tag = _sha(a.model) if a.engine in ("primavista", "seq") else None
+    run = a.run or (f"{a.engine}-{model_tag[:8]}" if model_tag else a.engine)
     run_dir = os.path.join(results, run)
     os.makedirs(run_dir, exist_ok=True)
 
@@ -596,9 +653,11 @@ def main():
                     "scored": f"{datetime.datetime.now():%Y-%m-%d %H:%M}"})
     if not a.no_read:      # how the predictions were made (kept when only re-scoring)
         summary.update({"code_commit": _git("rev-parse", "--short", "HEAD"),
-                        "threads_per_worker": a.threads if a.engine == "primavista" else None,
+                        "threads_per_worker": a.threads if a.engine in ("primavista", "seq") else None,
+                        "beam": a.beam if a.engine == "seq" else None,
+                        "bar_penalty": a.bar_penalty if a.engine == "seq" else None,
                         "upscale_below": a.upscale_below or None,
-                        "workers": a.workers if a.engine == "primavista" else 1})
+                        "workers": a.workers if a.engine in ("primavista", "seq") else 1})
     summary.setdefault("sets", {})
     for set_name in a.sets.split(","):
         if set_name not in SETS:

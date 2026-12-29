@@ -28,14 +28,28 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 DATA = os.environ.get("PRIMAVISTA_DATA") or os.path.join(os.path.dirname(HERE), "data")
-SEED_BASE = {"train": 0, "val": 5_000_000, "bench": 9_000_000}
+SEED_BASE = {"train": 0, "val": 5_000_000, "bench": 9_000_000, "extra": 7_000_000, "val_rare": 8_000_000}
 P_CORPUS = 0.15
+# failure-driven data: scores made up with the symbols the reader gets wrong
+# made common (octave clefs, 8vb / 15ma / 15mb marks, arpeggios, tuplet and
+# volta brackets). "extra" is training data, "val_rare" a validation set
+# that has enough of every rare class to measure it.
+RARE_KNOBS = {"p_staves": {1: 0.35, 2: 0.6, 3: 0.05}, "p_rare_clef": 0.6, "p_rare_clef_lh": 0.3,
+              "p_ottava": 0.7, "p_ottava15": 0.4, "p_ottava_low": 0.5, "p_arpeggio": 0.6,
+              "p_arpeggio_bar": 0.5, "p_tuplets": 0.6, "p_repeat": 0.5, "p_volta": 0.7}
+SPLIT_DIR = {"extra": "train_v2extra", "val_rare": os.path.join("train_v2extra", "val_rare")}
 EVAL_SPLITS = ("bench",)   # crops keep their own notes; lines that cut any are dropped
+
+
+def split_dir(split):
+    return os.path.join(DATA, SPLIT_DIR.get(split, split))
 
 
 def job_spec(split, i):
     seed = SEED_BASE[split] + i
     r = random.Random(seed * 7919 + 13)
+    if split in ("extra", "val_rare"):
+        return {"split": split, "i": i, "seed": seed, "kind": "gen", "knobs": RARE_KNOBS}
     kind = "corpus" if r.random() < P_CORPUS else "gen"
     return {"split": split, "i": i, "seed": seed, "kind": kind}
 
@@ -72,7 +86,7 @@ def work(spec):
             mei, meta = corpus.excerpt(k, rng)
             source = dict(meta, seed=seed, index=k)
         else:
-            mei, meta = scoregen.generate(seed)
+            mei, meta = scoregen.generate(seed, knobs=spec.get("knobs"))
             source = {"kind": "gen", "seed": seed, "style": meta["style"]}
         evaluation = spec["split"] in EVAL_SPLITS
         samples = render.render_score(mei, rng, font=font, source=source, check=spec.get("check", False),
@@ -82,7 +96,7 @@ def work(spec):
                 "samples": [], "dt": time.time() - t0}
     if spec.get("one_per_score") and samples:
         samples = [samples[rng.randrange(len(samples))]]
-    tmp = os.path.join(DATA, spec["split"], "_tmp")
+    tmp = os.path.join(split_dir(spec["split"]), "_tmp")
     os.makedirs(tmp, exist_ok=True)
     out = []
     for k, s in enumerate(samples):
@@ -121,7 +135,7 @@ def work(spec):
 
 
 def run(split, count, workers, start=0, bench_kinds=None, only=None, log=print):
-    d = os.path.join(DATA, split)
+    d = split_dir(split)
     os.makedirs(d, exist_ok=True)
     man_path = os.path.join(d, "manifest.jsonl")
     done = 0
@@ -206,7 +220,7 @@ def run(split, count, workers, start=0, bench_kinds=None, only=None, log=print):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("split", choices=["train", "val", "bench"])
+    ap.add_argument("split", choices=["train", "val", "bench", "extra", "val_rare"])
     ap.add_argument("--count", type=int, default=None)
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--start", type=int, default=0, help="first score index (resume with a new range)")
@@ -220,7 +234,8 @@ def main():
         kinds = ["video", "video", "scan", "clean"]
         run("bench", a.count or 300, a.workers, a.start, bench_kinds=kinds, only=a.only)
     else:
-        run(a.split, a.count or (40000 if a.split == "train" else 1000), a.workers, a.start, only=a.only)
+        default = {"train": 40000, "extra": 6000, "val_rare": 600}.get(a.split, 1000)
+        run(a.split, a.count or default, a.workers, a.start, only=a.only)
 
 
 if __name__ == "__main__":

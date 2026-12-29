@@ -69,6 +69,20 @@ DEFAULT_CONFIG = {
     "mask_up": 8,                          # stride-2 features passed up to the mask head
     "mask_hidden": 12,                     # hidden width of the stride-1 mask head
     "act": "hardswish",                    # hardswish (SiLU-shaped, ~4x cheaper on CPU) | silu | relu
+    # v2 options (off by default, so v1 checkpoints build the same net)
+    "side_mask": 0,                        # hidden width of a stride-2 mask head added to the mask logits
+    "attrs": [],                           # [[name, n_values], ...] per-object attribute groups (PointHead)
+    "attr_hidden": 48,                     # hidden width of the PointHead
+    "compose": {},                         # base class -> class name per "octave" value (null = impossible)
+    "compose_box": {},                     # variant -> [side, interlines]: its 8 / 15 extends the base box
+    "oct_read": [0.0],                     # where the octave is read: fractions of the box height
+    "oct_max": {},                         # base -> tau: a variant if any read point gives it >= tau
+    # classes whose symbols never overlap one another: weaker peaks within half
+    # a box of a stronger one are dropped (a tall arpeggio's or a long hairpin's
+    # heatmap ridge has several local maxima). On 250 validation systems (v2
+    # proxy) false positives fell arpeggio 41 -> 2, hairpin 7 -> 3, clef_C 9 -> 0
+    # for one true arpeggio lost. Composed bases (clefs, ottavas) always count.
+    "no_overlap": ["arpeggio", "hairpin", "clef_C"],
 }
 
 
@@ -139,6 +153,48 @@ class Up(nn.Module):
 # ----------------------------------------------------------------------------
 # the network
 
+class PointHead(nn.Module):
+    """Attributes of an object read at its stride-2 centre cell: two 3x3 convs
+    without padding over the 5x5 patch of decoder features around the cell,
+    then a 1x1 layer to the logits of every attribute group (concatenated).
+    Computed only at the requested cells, so it costs nothing per pixel."""
+
+    def __init__(self, cin, hidden, n_out, act):
+        super().__init__()
+        self.c1 = ConvBNAct(cin, hidden, 3, act=act)
+        self.c2 = ConvBNAct(hidden, hidden, 3, act=act)
+        self.c1.conv.padding = (0, 0)
+        self.c2.conv.padding = (0, 0)
+        self.out = nn.Conv2d(hidden, n_out, 1)
+        self.n_out = n_out
+
+    def forward(self, d2, b, y, x):
+        """d2 (B, C, H2, W2), b/y/x (n,) long cell indices -> logits (n, n_out)."""
+        if b.numel() == 0:
+            return d2.new_zeros((0, self.n_out))
+        p = F.pad(d2, (2, 2, 2, 2)).permute(0, 2, 3, 1)     # zero border, NHWC view
+        r = torch.arange(5, device=d2.device)
+        Y = y.view(-1, 1, 1) + r.view(1, 5, 1)
+        X = x.view(-1, 1, 1) + r.view(1, 1, 5)
+        z = p[b.view(-1, 1, 1), Y, X].permute(0, 3, 1, 2)      # (n, C, 5, 5)
+        z = self._valid3(self.c2, self._valid3(self.c1, z))  # (n, hidden, 1, 1)
+        # the 1x1 layer as a matmul too: a cuDNN conv on a new n is autotuned
+        # anew (with cudnn.benchmark), which made training steps 10x slower
+        return F.linear(z.flatten(1), self.out.weight.flatten(1).to(z.dtype), self.out.bias.to(z.dtype))
+
+    @staticmethod
+    def _valid3(cba, z):
+        """3x3 'valid' ConvBNAct as im2col + matmul: the number of patches changes
+        every call, and cuDNN autotuning would re-tune a conv for every new size
+        (BatchNorm on (n, C, H, W) is not autotuned)."""
+        n, _, H, W = z.shape
+        w = cba.conv.weight.reshape(cba.conv.out_channels, -1)
+        y = torch.matmul(w.to(z.dtype), F.unfold(z, 3))      # (n, out, (H-2)*(W-2))
+        if cba.conv.bias is not None:
+            y = y + cba.conv.bias.to(y.dtype).view(1, -1, 1)
+        return cba.act(cba.bn(y.view(n, -1, H - 2, W - 2)))
+
+
 class ReaderNet(nn.Module):
     def __init__(self, n_classes, n_masks, config=None):
         super().__init__()
@@ -171,6 +227,15 @@ class ReaderNet(nn.Module):
         mh, mu = cfg["mask_hidden"], cfg["mask_up"]
         self.mask_up = ConvBNAct(dec[3], mu, 1, act=a)
         self.mask_head = nn.Sequential(ConvBNAct(st + mu, mh, 3, act=a), nn.Conv2d(mh, n_masks, 1))
+        # v2: stride-2 mask logits straight from the decoder (classes of line that
+        # need context, e.g. tuplet / ending brackets vs staff lines and ledgers)
+        sm = int(cfg.get("side_mask") or 0)
+        self.side_mask = (nn.Sequential(ConvBNAct(dec[3], sm, 3, act=a), nn.Conv2d(sm, n_masks, 1))
+                          if sm else None)
+        self.attr_groups = [(str(n), int(k)) for n, k in (cfg.get("attrs") or [])]
+        self.point_head = (PointHead(dec[3], int(cfg.get("attr_hidden", 48)),
+                                     sum(k for _, k in self.attr_groups), a)
+                           if self.attr_groups else None)
         self._init_heads()
 
     def _init_heads(self):
@@ -178,8 +243,13 @@ class ReaderNet(nn.Module):
         nn.init.constant_(self.heat_out.bias, -4.6)
         nn.init.normal_(self.heat_out.weight, std=0.001)
         nn.init.constant_(self.mask_head[-1].bias, -3.0)
+        if self.side_mask is not None:                     # starts as a no-op
+            nn.init.zeros_(self.side_mask[-1].weight)
+            nn.init.zeros_(self.side_mask[-1].bias)
 
-    def forward(self, x):
+    def forward(self, x, feats=False):
+        """-> heat, reg, mask logits (and the stride-2 decoder features d2,
+        input of the PointHead, if feats)."""
         f1 = self.stem(x)
         f2 = self.stages[0](f1)
         f4 = self.stages[1](f2)
@@ -195,6 +265,11 @@ class ReaderNet(nn.Module):
         reg = self.reg_out(h)
         m = F.interpolate(self.mask_up(d2), size=f1.shape[-2:], mode="bilinear", align_corners=False)
         mask = self.mask_head(torch.cat([m, f1], 1))
+        if self.side_mask is not None:
+            mask = mask + F.interpolate(self.side_mask(d2), size=f1.shape[-2:], mode="bilinear",
+                                        align_corners=False)
+        if feats:
+            return heat, reg, mask, d2
         return heat, reg, mask
 
     def fuse(self):
@@ -356,34 +431,43 @@ def model_from_checkpoint_dict(ck):
 # ----------------------------------------------------------------------------
 # inference
 
-def _forward_tiled(model, x, max_pixels, tile_w, overlap):
+def _forward_tiled(model, x, max_pixels, tile_w, overlap, feats=False):
     """Run the net on a padded (1, 1, H, W) tensor, whole or in overlapping
     vertical-cut tiles along x. Returns heat, reg (stride 2) and mask (stride 1)
-    logits for the whole padded image."""
+    logits for the whole padded image (and the stride-2 features if feats)."""
     _, _, H, W = x.shape
     tile_w = max(256, (tile_w // 32) * 32)
     overlap = max(32, (overlap // 32) * 32)
     if H * W <= max_pixels or W <= tile_w:
-        return model(x)
+        return model(x, feats=True) if feats else model(x)
     starts = tile_starts(W, tile_w, overlap)
     n = len(starts)
     # boundary between tile i and i+1: middle of their overlap, on the 32 grid
     bounds = [0] + [int(round((starts[i + 1] + starts[i] + tile_w) / 64.0)) * 32
                     for i in range(n - 1)] + [W]
-    heat = reg = mask = None
+    heat = reg = mask = d2 = None
     for i, s in enumerate(starts):
         e = s + tile_w
-        h_, r_, m_ = model(x[..., s:e])
+        if feats:
+            h_, r_, m_, f_ = model(x[..., s:e], feats=True)
+        else:
+            h_, r_, m_ = model(x[..., s:e])
         if heat is None:
             cl = torch.channels_last if h_.is_contiguous(memory_format=torch.channels_last) \
                 else torch.contiguous_format
             heat = torch.empty((1, h_.shape[1], H // 2, W // 2), dtype=h_.dtype, memory_format=cl)
             reg = torch.empty((1, r_.shape[1], H // 2, W // 2), dtype=r_.dtype, memory_format=cl)
             mask = torch.empty((1, m_.shape[1], H, W), dtype=m_.dtype, memory_format=cl)
+            if feats:
+                d2 = torch.empty((1, f_.shape[1], H // 2, W // 2), dtype=f_.dtype, memory_format=cl)
         a, b = bounds[i], bounds[i + 1]
         heat[..., a // 2:b // 2] = h_[..., (a - s) // 2:(b - s) // 2]
         reg[..., a // 2:b // 2] = r_[..., (a - s) // 2:(b - s) // 2]
         mask[..., a:b] = m_[..., a - s:b - s]
+        if feats:
+            d2[..., a // 2:b // 2] = f_[..., (a - s) // 2:(b - s) // 2]
+    if feats:
+        return heat, reg, mask, d2
     return heat, reg, mask
 
 
@@ -402,19 +486,22 @@ def _logit(p):
     return math.log(p / (1 - p))
 
 
-def decode_heat(heat, reg, thresholds, max_objects=4000, stride=2, max_candidates=200_000):
+def decode_heat(heat, reg, thresholds, max_objects=4000, stride=2, max_candidates=200_000,
+                return_cells=False):
     """Peaks of the class heatmaps (3x3 local maxima above the class threshold).
 
     heat (h, w, K) logits and reg (h, w, 4), any strides (the NHWC view of a
     channels-last output is free). Returns an array of rows
     (cls, cx, cy, w, h, score) in NET pixel coordinates, w/h in interlines.
     max_pool2d is very slow on CPU, so the threshold goes first and the 3x3
-    neighbourhood is only checked at the (few) candidates."""
+    neighbourhood is only checked at the (few) candidates. return_cells: also
+    the (y, x) peak cells (long tensors)."""
     h, w, K = heat.shape
     thr = torch.tensor([_logit(t) for t in thresholds], dtype=heat.dtype)
     cand = (heat > thr).nonzero(as_tuple=False)               # (n, 3) = y, x, cls
     if cand.shape[0] == 0:
-        return np.zeros((0, 6), np.float32)
+        e = np.zeros((0, 6), np.float32)
+        return (e, cand[:, 0], cand[:, 1]) if return_cells else e
     y, x, c = cand.unbind(1)
     v = heat[y, x, c]
     if v.shape[0] > max_candidates:
@@ -438,7 +525,155 @@ def decode_heat(heat, reg, thresholds, max_objects=4000, stride=2, max_candidate
     cy = (y.float() + r[:, 1].clamp(0, 1)) * stride
     out = torch.stack([c.float(), cx, cy, r[:, 2].clamp(min=0), r[:, 3].clamp(min=0),
                        torch.sigmoid(v.float())], 1)
+    if return_cells:
+        return out.numpy(), y, x
     return out.numpy()
+
+
+# ----------------------------------------------------------------------------
+# v2 heads: compositional classes and per-object attributes
+
+STEM_NAMES = ("none", "up", "down")
+POS_MIN = -12
+
+
+def composed_variants(model):
+    """Class names that a compositional model never predicts directly (their
+    base class + the octave attribute name them)."""
+    comp = model.config.get("compose") or {}
+    return {n for base, vs in comp.items() for n in vs if n and n != base}
+
+
+# Where a composed symbol's octave (the 8 / 15 of an octave clef or ottava
+# mark) is read: fractions of its (base glyph) box height along its vertical
+# axis, averaged. The 8 of a treble clef sits just beyond the glyph, about
+# 0.57 box heights from its centre. train_reader.attr_loss teaches these
+# points; a checkpoint names its own in config["oct_read"].
+OCT_READ_FRACS = (-0.6, -0.45, -0.3, -0.15, 0.0, 0.15, 0.3, 0.45, 0.6)
+
+
+def dedup_composed(det, cy_cells, cx_cells, class_names, comp, net_interline=16.0, extra=()):
+    """Drop weaker peaks of a composed class (clef, ottava mark), or of a class
+    in `extra` (config["no_overlap"]: arpeggio), that lie inside half a box of
+    a stronger one: two such symbols never overlap; a clef often draws a second
+    weak peak where its octave variant's centre would be (the variants' boxes
+    include the 8), a tall arpeggio several along its ridge. det (n, 6) from
+    decode_heat (net px, w/h in interlines). Returns det, cy_cells, cx_cells
+    filtered."""
+    classes = list(comp or {}) + [c for c in extra if c not in (comp or {})]
+    if len(det) == 0 or not classes:
+        return det, cy_cells, cx_cells
+    keep = np.ones(len(det), bool)
+    names = np.array([class_names[int(c)] for c in det[:, 0]])
+    for base in classes:
+        idx = np.nonzero(names == base)[0]
+        if len(idx) < 2:
+            continue
+        idx = idx[np.argsort(-det[idx, 5], kind="stable")]
+        kept = []
+        for i in idx:
+            for k in kept:
+                w = max(det[i, 3], det[k, 3]) * net_interline
+                h = max(det[i, 4], det[k, 4]) * net_interline
+                if abs(det[i, 1] - det[k, 1]) < 0.5 * w and abs(det[i, 2] - det[k, 2]) < 0.5 * h:
+                    keep[i] = False
+                    break
+            if keep[i]:
+                kept.append(i)
+    if keep.all():
+        return det, cy_cells, cx_cells
+    sel = torch.as_tensor(np.nonzero(keep)[0], dtype=torch.long)
+    return det[keep], cy_cells[sel.to(cy_cells.device)], cx_cells[sel.to(cx_cells.device)]
+
+
+@torch.no_grad()
+def read_attrs(model, d2, det, cy_cells, cx_cells, class_names, net_interline=16.0):
+    """Rename composed detections and read per-notehead attributes.
+
+    det (n, 6) rows from decode_heat (classes renamed in place), cells (n,) the
+    peak cells, d2 (1, C, H2, W2). Returns a list aligned with det: attribute
+    dict or None. A composed detection's octave is read at the
+    config["oct_read"] points along its box: for a base in config["oct_max"]
+    the variant that any point gives at least tau (the 8 of an octave clef is
+    seen only near it), else the default; otherwise the mean's argmax. A
+    renamed variant's box is then extended by config["compose_box"] (the 8
+    beside the base glyph)."""
+    out = [None] * len(det)
+    if model.point_head is None or len(det) == 0:
+        return out
+    comp = model.config.get("compose") or {}
+    groups = model.attr_groups
+    gi = {n: i for i, (n, _) in enumerate(groups)}
+    sel = [i for i, row in enumerate(det)
+           if class_names[int(row[0])].startswith("notehead_") or class_names[int(row[0])] in comp]
+    if not sel:
+        return out
+    idx = torch.as_tensor(sel, dtype=torch.long)
+    yy, xx = cy_cells[idx].long(), cx_cells[idx].long()
+    # extra points along composed boxes, after the centres
+    fr = [float(f) for f in (model.config.get("oct_read") or [0.0]) if f != 0.0]
+    multi = [j for j, i in enumerate(sel) if class_names[int(det[i, 0])] in comp] if "octave" in gi and fr else []
+    extra_of = {}
+    if multi:
+        h2 = d2.shape[2]
+        ey, ex = [], []
+        for j in multi:
+            hc = float(det[sel[j], 4]) * net_interline / 2.0          # box height in cells
+            extra_of[j] = range(len(yy) + len(ey), len(yy) + len(ey) + len(fr))
+            ey += [min(max(int(yy[j]) + int(round(f * hc)), 0), h2 - 1) for f in fr]
+            ex += [int(xx[j])] * len(fr)
+        yy = torch.cat([yy, torch.as_tensor(ey, dtype=yy.dtype, device=yy.device)])
+        xx = torch.cat([xx, torch.as_tensor(ex, dtype=xx.dtype, device=xx.device)])
+    logits = model.point_head(d2, torch.zeros_like(yy), yy, xx).float()
+    parts, o = [], 0
+    for _, k in groups:
+        parts.append(torch.softmax(logits[:, o:o + k], 1))
+        o += k
+    ids = {n: i for i, n in enumerate(class_names)}
+    for j, i in enumerate(sel):
+        name = class_names[int(det[i, 0])]
+        if name in comp and "octave" in gi:
+            po = parts[gi["octave"]]
+            pts = [j] + list(extra_of.get(j, []))
+            pr = po[pts].mean(0)
+            allowed = torch.tensor([v is not None for v in comp[name]] + [False] * len(pr))[:len(pr)]
+            pr[~allowed] = -1
+            v = int(pr.argmax())
+            tau = (model.config.get("oct_max") or {}).get(name)
+            if tau is not None and len(pts) > 1:
+                dflt = 0 if comp[name][0] is not None else int(allowed.float().argmax())
+                pk = po[pts].clone()
+                pk[:, ~allowed] = -1
+                pk[:, dflt] = -1
+                best = float(pk.max())
+                v = int(pk.max(0).values.argmax()) if best >= tau else dflt
+                if v != dflt:
+                    pr = pk.max(0).values
+            var = comp[name][v]
+            det[i, 0] = ids[var]
+            ext = (model.config.get("compose_box") or {}).get(var)
+            if ext:                                   # [side, interlines]
+                e = float(ext[1])
+                det[i, 2] += (e if ext[0] == "bottom" else -e) * net_interline / 2.0
+                det[i, 4] += e
+            out[i] = {"octave": v, "octave_p": round(float(pr[v]), 4)}
+            continue
+        a = {}
+        for (g, _), pr in zip(groups, parts):
+            if g == "octave":
+                continue
+            v = int(pr[j].argmax())
+            a[g + "_p"] = round(float(pr[j, v]), 4)
+            if g == "stem":
+                a[g] = STEM_NAMES[v]
+            elif g == "pos":
+                a[g] = v + POS_MIN
+            elif g == "grace":
+                a[g] = bool(v)
+            else:
+                a[g] = v
+        out[i] = a
+    return out
 
 
 @torch.inference_mode()
@@ -452,7 +687,11 @@ def infer(model, img, interline=None, thresholds=None, want_masks=True, mask_dty
     Returns {"objects": [(class_id, class_name, cx, cy, w, h, score), ...]
              (ORIGINAL image coordinates, continuous pixel units),
              "masks": {name: (H, W) uint8 0-255 (or float32 0-1)},
-             "scale": net px per original px, "timing": {...} (seconds)}.
+             "scale": net px per original px, "timing": {...} (seconds),
+             "attrs": [None or {...}] aligned with objects: per notehead (v2
+             checkpoints) beams 0..4 (4 = four or more), stem none/up/down,
+             pos (staff position, half spaces above the bottom line), dots,
+             grace, each with a probability "<name>_p"}.
     """
     t0 = time.perf_counter()
     meta = model.meta
@@ -471,19 +710,32 @@ def infer(model, img, interline=None, thresholds=None, want_masks=True, mask_dty
     a = pad32(to_input(small))
     x = torch.from_numpy(a)[None, None].contiguous(memory_format=torch.channels_last)
     t1 = time.perf_counter()
-    heat, reg, mask = _forward_tiled(model, x, max_pixels, tile_w, overlap)
+    v2 = getattr(model, "point_head", None) is not None
+    d2 = None
+    if v2:
+        heat, reg, mask, d2 = _forward_tiled(model, x, max_pixels, tile_w, overlap, feats=True)
+        skip = composed_variants(model)
+        thr = [2.0 if n in skip else t for n, t in zip(names, thr)]       # never fire
+    else:
+        heat, reg, mask = _forward_tiled(model, x, max_pixels, tile_w, overlap)
     t2 = time.perf_counter()
 
     hh, hw = (hn + 1) // 2, (wn + 1) // 2
-    det = decode_heat(heat[0].permute(1, 2, 0)[:hh, :hw], reg[0].permute(1, 2, 0)[:hh, :hw],
-                      thr, max_objects)
+    det, py, px = decode_heat(heat[0].permute(1, 2, 0)[:hh, :hw], reg[0].permute(1, 2, 0)[:hh, :hw],
+                              thr, max_objects, return_cells=True)
     il_net = meta["net_interline"]
+    if v2:
+        det, py, px = dedup_composed(det, py, px, names, model.config.get("compose") or {}, il_net,
+                                     model.config.get("no_overlap") or ())
+    attrs = read_attrs(model, d2, det, py, px, names, il_net) if v2 else [None] * len(det)
     objects = []
-    for c, cx, cy, bw, bh, sc in det:
+    for (c, cx, cy, bw, bh, sc), at in zip(det, attrs):
         c = int(c)
-        objects.append((c, names[c], float(cx / sx), float(cy / sy),
-                        float(bw * il_net / sx), float(bh * il_net / sy), float(sc)))
-    objects.sort(key=lambda o: (o[2], o[3]))
+        objects.append(((c, names[c], float(cx / sx), float(cy / sy),
+                         float(bw * il_net / sx), float(bh * il_net / sy), float(sc)), at))
+    objects.sort(key=lambda o: (o[0][2], o[0][3]))
+    attrs = [a for _, a in objects]
+    objects = [o for o, _ in objects]
     t3 = time.perf_counter()
 
     masks = {}
@@ -500,6 +752,6 @@ def infer(model, img, interline=None, thresholds=None, want_masks=True, mask_dty
             chans = list(np.moveaxis(big, 2, 0).copy())
         masks = {name: chans[i] for i, name in enumerate(meta["mask_names"])}
     t4 = time.perf_counter()
-    return {"objects": objects, "masks": masks, "scale": s,
+    return {"objects": objects, "masks": masks, "scale": s, "attrs": attrs,
             "timing": {"prep": t1 - t0, "net": t2 - t1, "decode": t3 - t2,
                        "masks": t4 - t3, "total": t4 - t0}}

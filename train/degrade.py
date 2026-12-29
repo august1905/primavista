@@ -150,7 +150,10 @@ def native_spacing(rng, kind):
     return rng.uniform(13, 24)
 
 
-def resample(x, rng, s_native, codec_q=None, blur=0.0, noise_sd=0.0):
+def resample(x, rng, s_native, codec_q=None, blur=0.0, noise_sd=0.0, threshold=None):
+    """Down to s_native px between staff lines (from 20), blur / noise / codec
+    there, back up with cubic interpolation. threshold: binarize at the native
+    resolution (a bilevel scan, which the reader's upscaling then smooths)."""
     h, w = x.shape
     f = s_native / 20.0
     sw, sh = max(8, int(round(w * f))), max(8, int(round(h * f)))
@@ -164,6 +167,8 @@ def resample(x, rng, s_native, codec_q=None, blur=0.0, noise_sd=0.0):
         if rng.random() < 0.4:     # a second grid (16x16 macroblock / re-encode look)
             small = jpeg(small, min(95, codec_q + rng.integers(0, 25)),
                          (int(rng.integers(1, 8)), int(rng.integers(1, 8))))
+    if threshold is not None:
+        small = np.where(small < threshold, 20.0, 255.0).astype(np.float32)
     return cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
 
 
@@ -185,7 +190,10 @@ def video(img, rng, mask=None):
     return np.clip(x, 0, 255).astype(np.uint8), noise
 
 
-def scan(img, rng, mask=None):
+def scan(img, rng, mask=None, lowres=0.0):
+    """Old print. lowres: probability of a low-resolution scan, 8-13 px between
+    staff lines (common in library and IMSLP scans; the reader upscales them to
+    20 px), half of them bilevel at that resolution."""
     h, w = img.shape
     noise = np.zeros((h, w), bool)
     ink = (255 - img).astype(np.float32)
@@ -235,9 +243,14 @@ def scan(img, rng, mask=None):
         gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
         x = cv2.remap(x.astype(np.float32), gx + dx, gy + dy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     # scan resolution + mild compression
-    x = resample(x, rng, native_spacing(rng, "scan"),
+    s_nat, thr = native_spacing(rng, "scan"), None
+    if lowres > 0 and rng.random() < lowres:     # (no extra draw when off: same stream as before)
+        s_nat = rng.uniform(8, 13)
+        if rng.random() < 0.5:
+            thr = rng.uniform(110, 190)
+    x = resample(x, rng, s_nat,
                  codec_q=int(rng.integers(55, 96)) if rng.random() < 0.6 else None,
-                 blur=rng.choice([0.0, rng.uniform(0.2, 0.6)]), noise_sd=rng.uniform(0, 4))
+                 blur=rng.choice([0.0, rng.uniform(0.2, 0.6)]), noise_sd=rng.uniform(0, 4), threshold=thr)
     if rng.random() < 0.35:   # binarized scan
         t = rng.uniform(140, 200)
         x = np.where(x < t, rng.uniform(0, 40), 255.0)
@@ -254,8 +267,10 @@ def clean(img, rng, mask=None):
     return img.copy(), np.zeros(img.shape, bool)
 
 
-def degrade(img, rng, kind, mask=None):
-    return {"video": video, "scan": scan, "clean": clean}[kind](img, rng, mask)
+def degrade(img, rng, kind, mask=None, lowres=0.0):
+    if kind == "scan":
+        return scan(img, rng, mask, lowres=lowres)
+    return {"video": video, "clean": clean}[kind](img, rng, mask)
 
 
 def random_kind(rng, p=(0.65, 0.25, 0.10)):

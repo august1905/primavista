@@ -49,7 +49,7 @@ XLINK = "{http://www.w3.org/1999/xlink}href"
 VRV_DATA = os.path.join(os.path.dirname(verovio.__file__), "data")
 FONTS = ["Leipzig", "Bravura", "Leland", "Petaluma", "Gootville"]
 S_PX = 20.0
-GT_VERSION = 1
+GT_VERSION = 2        # 2: glyph boxes inside rotated groups (arpeggios) are rotated too
 
 verovio.enableLog(verovio.LOG_OFF)
 
@@ -151,6 +151,27 @@ _NUM = re.compile(r"-?\d+(?:\.\d+)?(?:e-?\d+)?")
 
 def _nums(s):
     return [float(v) for v in _NUM.findall(s or "")]
+
+
+def _rotation(tr):
+    """(angle in degrees, cx, cy) of an SVG rotate(a cx cy) transform, or None."""
+    m = re.search(r"rotate\(\s*([-\d.e]+)(?:[ ,]+([-\d.e]+)[ ,]+([-\d.e]+))?\s*\)", tr or "")
+    if not m:
+        return None
+    return float(m.group(1)), float(m.group(2) or 0.0), float(m.group(3) or 0.0)
+
+
+def rotate_box(box, rot):
+    """Axis-aligned box of `box` (x0, y0, x1, y1) rotated by rot = (degrees, cx, cy)
+    the way SVG rotate() does it (y axis down)."""
+    a, cx, cy = rot
+    c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
+    xs, ys = [], []
+    for x, y in ((box[0], box[1]), (box[2], box[1]), (box[0], box[3]), (box[2], box[3])):
+        dx, dy = x - cx, y - cy
+        xs.append(cx + c * dx - s * dy)
+        ys.append(cy + s * dx + c * dy)
+    return (min(xs), min(ys), max(xs), max(ys))
 
 
 def _translate_scale(tr):
@@ -398,6 +419,9 @@ class Page:
                     staff_counter += 1
                 if "placeholder" in cls:
                     n["hidden"] = True
+                rot = _rotation(ch.get("transform"))
+                if rot is not None and abs(rot[0]) > 1e-6:
+                    n["rot"] = rot
                 if c0 in ("note", "chord", "rest", "mRest", "multiRest", "beam", "tuplet", "tie", "slur",
                           "octave", "clef", "keySig", "meterSig", "barLine", "dynam", "harm", "fing", "mNum",
                           "tempo", "dir", "syl", "voltaBracket", "ending", "hairpin", "fermata", "arpeg",
@@ -457,6 +481,8 @@ class Page:
             code = href[1:].split("-")[0]
             (tx, ty), sc = _translate_scale(el.get("transform"))
             gbox = glyph_box(self.font, code, tx, ty, sc)
+            if gbox is not None and ctx.get("rot") is not None:
+                gbox = rotate_box(gbox, ctx["rot"])
         if tag == "text":
             mask = "text"
             kind = next((c for c in reversed(chain) if c in TEXT_CLASS), None)

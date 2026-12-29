@@ -25,6 +25,44 @@ draw notes inside text (Leland, Bravura, ...) go in `data/fonts/` as `.ttf`.
 
 `train_reader.py --resume` reads `last_state.pth` from your own run folder.
 
+ReaderNet v2 (the same backbone with more heads and better targets):
+
+    python make_data.py extra --count 4000     # rare symbols made frequent (own folder)
+    python make_data.py val_rare --count 600
+    python train_reader.py --run r2 --v2 --extra train_v2extra --lowres-scan 0.4 \
+        --steps 150000 --schedule wsd --bs 12 --workers 6 \
+        --bench-every 25000 --bench-from 75000 --bench-dir <data>/bench_v2 --bench-gate <gate.py>
+    python eval_heads.py                    # notehead attributes: network vs assembler
+
+`--v2` keeps symbols cut by the crop or image edge as targets (or as "don't
+care" when too little shows), trains octave clefs and ottava marks as their
+base class plus an octave attribute, reads beams / stem / staff position / dots
+/ grace per notehead (`net.infer(...)["attrs"]`), adds a stride-2 mask head for
+lines that need context (tuplet and ending brackets), draws long or tall symbols
+with elliptical Gaussians and samples systems with rare classes more often.
+An octave clef's target is its base clef's glyph box (the 8 left out, so the
+clef channel has one geometry); its octave is taught at points along the box
+and read there (checkpoint config `oct_read`): a clef is an octave clef when
+any point sees the 8 (`oct_max`), and its box gets the 8 back (`compose_box`).
+Checkpoints without these keys read the octave at the centre.
+`net.infer` also drops a weaker clef / ottava peak inside half a box of a
+stronger one, and does the same for the classes in the checkpoint config
+`no_overlap` (default: arpeggio, hairpin, C clef; a tall or long symbol's
+heatmap ridge has several peaks).
+`--eval-ckpt F` validates any checkpoint with the same code and ground truth;
+`--bench-every` scores checkpoints with `eval_notes.py` in the background and
+keeps `bench_best.safetensors`.
+
+Training folders can be mixed with shares instead of `train/` + `--extra`
+(`--mix train=0.4,train_v2extra=0.1,train_v3/camera=0.2,...`, relative to the
+data folder): each draw picks a folder by its share, then a system in it (by
+the rare-class repeat factors). A system whose json has `loader_mix` (already
+degraded data says `[0, 0, 1]`: clean only) gets that video / scan / clean mix
+instead of the loader's. The mask loss's Dice term counts only the mask bits
+that have pixels in the batch: on a batch without any, Dice pushed every pixel
+of a rare bit far below 0.5 (tuplet and ending bracket masks never fired);
+`--dice-on-empty` restores the old loss.
+
 | file | purpose |
 |---|---|
 | `scoregen.py` | makes up piano scores, as MEI |
@@ -36,6 +74,7 @@ draw notes inside text (Leland, Bravura, ...) go in `data/fonts/` as `.ttf`.
 | `degrade.py` | makes clean images look like video frames or old prints |
 | `reader_data.py`, `train_reader.py`, `eval_reader.py` | the network |
 | `eval_notes.py`, `scoring.py`, `musicxml_events.py` | score the finished music |
+| `eval_heads.py` | notehead attributes on the bench, network vs assembler |
 | `make_eval.py`, `sources.py` | evaluation sets; licences of downloaded music |
 | `scorecard.py` | scores a model with confidence intervals, keeps a results table |
 
