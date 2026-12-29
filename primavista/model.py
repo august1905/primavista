@@ -64,6 +64,7 @@ class Cand:
     dots: int = 0
     cost: float = 0.0
     why: str = ""
+    feat: dict | None = None     # the features of its cost (costs.py): cost = w . feat
 
     @property
     def written(self):

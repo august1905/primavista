@@ -486,6 +486,18 @@ def _logit(p):
     return math.log(p / (1 - p))
 
 
+# classes that can be confused with each other (name prefixes): the
+# alternatives of a peak are the other classes of its family at its cell
+ALT_PREFIXES = ("notehead_", "rest_", "acc_", "clef_", "ts_", "dot_", "flag_", "tuplet_")
+N_ALTS = 3
+
+
+def alt_families(names):
+    """Class ids grouped by ALT_PREFIXES (families of two or more)."""
+    fams = [[k for k, n in enumerate(names) if n.startswith(p)] for p in ALT_PREFIXES]
+    return [f for f in fams if len(f) > 1]
+
+
 def decode_heat(heat, reg, thresholds, max_objects=4000, stride=2, max_candidates=200_000,
                 return_cells=False):
     """Peaks of the class heatmaps (3x3 local maxima above the class threshold).
@@ -528,6 +540,33 @@ def decode_heat(heat, reg, thresholds, max_objects=4000, stride=2, max_candidate
     if return_cells:
         return out.numpy(), y, x
     return out.numpy()
+
+
+def alternatives(heat, y, x, c, families):
+    """(n, N_ALTS, 2): the other classes of each peak's family (alt_families)
+    at its cell (heat (h, w, K) logits, y/x/c the peaks' cells and classes),
+    most likely first: (class id or -1 for none, sigmoid score)."""
+    n = int(c.shape[0])
+    res = np.full((n, N_ALTS, 2), -1.0, np.float32)
+    res[:, :, 1] = 0.0
+    if n == 0:
+        return res
+    cell = heat[y, x].float()                                 # (n, K)
+    cn = c.numpy()
+    for fam in families:
+        fam = [k for k in fam if k < cell.shape[1]]
+        rows = np.nonzero(np.isin(cn, fam))[0]
+        if not len(rows) or len(fam) < 2:
+            continue
+        ft = torch.tensor(fam)
+        sub = cell[torch.from_numpy(rows)][:, ft]             # (m, |fam|)
+        own = torch.from_numpy(cn[rows])[:, None] == ft[None, :]
+        sub = sub.masked_fill(own, float("-inf"))
+        k = min(N_ALTS, len(fam) - 1)
+        val, ix = torch.topk(sub, k, dim=1)
+        res[rows, :k, 0] = ft[ix].numpy()
+        res[rows, :k, 1] = torch.sigmoid(val).numpy()
+    return res
 
 
 # ----------------------------------------------------------------------------
@@ -686,6 +725,8 @@ def infer(model, img, interline=None, thresholds=None, want_masks=True, mask_dty
                checkpoint's src_interline, i.e. 20 px chunks).
     Returns {"objects": [(class_id, class_name, cx, cy, w, h, score), ...]
              (ORIGINAL image coordinates, continuous pixel units),
+             "alts": per object, [(class_name, score), ...] the likeliest
+             other classes of its family at its peak (alternatives),
              "masks": {name: (H, W) uint8 0-255 (or float32 0-1)},
              "scale": net px per original px, "timing": {...} (seconds),
              "attrs": [None or {...}] aligned with objects: per notehead (v2
@@ -693,6 +734,9 @@ def infer(model, img, interline=None, thresholds=None, want_masks=True, mask_dty
              pos (staff position, half spaces above the bottom line), dots,
              grace, each with a probability "<name>_p"}.
     """
+    if getattr(model, "backend", None) == "onnx":       # primavista.backends: ONNX Runtime
+        return model.infer(img, interline, thresholds, want_masks, mask_dtype, max_pixels, tile_w,
+                           overlap, max_objects)
     t0 = time.perf_counter()
     meta = model.meta
     src_il = float(interline or meta["src_interline"])
@@ -721,21 +765,26 @@ def infer(model, img, interline=None, thresholds=None, want_masks=True, mask_dty
     t2 = time.perf_counter()
 
     hh, hw = (hn + 1) // 2, (wn + 1) // 2
-    det, py, px = decode_heat(heat[0].permute(1, 2, 0)[:hh, :hw], reg[0].permute(1, 2, 0)[:hh, :hw],
-                              thr, max_objects, return_cells=True)
+    hv, rv = heat[0].permute(1, 2, 0)[:hh, :hw], reg[0].permute(1, 2, 0)[:hh, :hw]
+    det, py, px = decode_heat(hv, rv, thr, max_objects, return_cells=True)
     il_net = meta["net_interline"]
     if v2:
         det, py, px = dedup_composed(det, py, px, names, model.config.get("compose") or {}, il_net,
                                      model.config.get("no_overlap") or ())
+    # the likeliest other classes at each peak (before read_attrs renames
+    # composed classes)
+    alt = alternatives(hv, py, px, torch.from_numpy(det[:, 0].astype(np.int64)), alt_families(names))
     attrs = read_attrs(model, d2, det, py, px, names, il_net) if v2 else [None] * len(det)
     objects = []
-    for (c, cx, cy, bw, bh, sc), at in zip(det, attrs):
+    for (c, cx, cy, bw, bh, sc), at, al in zip(det, attrs, alt):
         c = int(c)
         objects.append(((c, names[c], float(cx / sx), float(cy / sy),
-                         float(bw * il_net / sx), float(bh * il_net / sy), float(sc)), at))
+                         float(bw * il_net / sx), float(bh * il_net / sy), float(sc)), at,
+                        [(names[int(k)], float(p)) for k, p in al if k >= 0]))
     objects.sort(key=lambda o: (o[0][2], o[0][3]))
-    attrs = [a for _, a in objects]
-    objects = [o for o, _ in objects]
+    attrs = [a for _, a, _ in objects]
+    alts = [al for _, _, al in objects]
+    objects = [o for o, _, _ in objects]
     t3 = time.perf_counter()
 
     masks = {}
@@ -752,6 +801,6 @@ def infer(model, img, interline=None, thresholds=None, want_masks=True, mask_dty
             chans = list(np.moveaxis(big, 2, 0).copy())
         masks = {name: chans[i] for i, name in enumerate(meta["mask_names"])}
     t4 = time.perf_counter()
-    return {"objects": objects, "masks": masks, "scale": s, "attrs": attrs,
+    return {"objects": objects, "alts": alts, "masks": masks, "scale": s, "attrs": attrs,
             "timing": {"prep": t1 - t0, "net": t2 - t1, "decode": t3 - t2,
                        "masks": t4 - t3, "total": t4 - t0}}

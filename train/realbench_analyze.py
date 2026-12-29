@@ -42,11 +42,11 @@ def _color(name):
     return (120, 120, 120)
 
 
-def pitch_only_f1(pred_xml, gold_xml):
+def pitch_only_f1(pred_xml, gold_xml, n_staves=2):
     """F1 of the multiset of MIDI pitches (onsets and durations ignored)."""
     import musicxml_events
-    t = musicxml_events.read_chunk([gold_xml], 2)
-    p = musicxml_events.read_chunk([pred_xml], 2) if pred_xml and os.path.isfile(pred_xml) else None
+    t = musicxml_events.read_chunk([gold_xml], n_staves)
+    p = musicxml_events.read_chunk([pred_xml], n_staves) if pred_xml and os.path.isfile(pred_xml) else None
 
     def bag(x):
         c = collections.Counter()
@@ -62,8 +62,34 @@ def pitch_only_f1(pred_xml, gold_xml):
         len(p["measures"]) if p else 0
 
 
-def classify(rec, f1, err_rate, pof, bars_t, bars_p, page):
-    """First failing step; err_rate is SER (systems) or OMR-NED (pages), in %."""
+def bar_length(chunk):
+    """The most common bar length of a read score (onset + duration of its
+    last-ending note, in quarters), or None: the meter the bars actually fill."""
+    from fractions import Fraction
+    c = collections.Counter()
+    for m in (chunk or {}).get("measures", []):
+        ends = [Fraction(on).limit_denominator(96) + Fraction(du).limit_denominator(96)
+                for row in m["staves"] if row for on, du, ps, g in row.get("events", []) if not g]
+        if ends:
+            c[max(ends)] += 1
+    return c.most_common(1)[0][0] if c else None
+
+
+def meter_ok(pred_xml, gold_xml, n_staves=2):
+    """Do the predicted bars fill the same length as the truth's? None: unknown."""
+    import musicxml_events
+    if not pred_xml or not os.path.isfile(pred_xml):
+        return None
+    t, p = bar_length(musicxml_events.read_chunk([gold_xml], n_staves)), \
+        bar_length(musicxml_events.read_chunk([pred_xml], n_staves))
+    return None if t is None or p is None else t == p
+
+
+def classify(rec, f1, err_rate, pof, bars_t, bars_p, page, meter=None):
+    """First failing step; err_rate is SER (systems) or OMR-NED (pages), in %.
+    meter: whether the predicted bars fill the truth's bar length (None: unknown);
+    a wrong one (time signature missed or not printed on the page, bar
+    arithmetic not enforced) shifts every onset after it."""
     e = rec.get("error") or ""
     if not rec.get("ok"):
         return "system finding" if "no system" in e else "staff detection" if "staff" in e else "crash"
@@ -75,12 +101,14 @@ def classify(rec, f1, err_rate, pof, bars_t, bars_p, page):
         return "barlines"
     if pof < 0.85:
         return "symbols"
+    if page and meter is False:
+        return "meter (bar length)"
     if f1 < 0.9:
         return "rhythm"
     return "notation only"
 
 
-def overlay(item, out_png, text_lines, page_mode=False):
+def overlay(item, out_png, text_lines, page_mode=False, staves=2):
     """System: the input image above the crop the reader saw, with its staves
     and detections drawn. Page: the page the reader saw with the systems it
     found boxed."""
@@ -96,7 +124,7 @@ def overlay(item, out_png, text_lines, page_mode=False):
         f = W / img.shape[1]
         return cv2.resize(img, (W, max(1, int(img.shape[0] * f))), interpolation=cv2.INTER_AREA)
     if page_mode:
-        page = pages.prepare_page(pages.PageSource("x", gray), 2)
+        page = pages.prepare_page(pages.PageSource("x", gray), staves)
         vis = cv2.cvtColor(page.img, cv2.COLOR_GRAY2BGR)
         for i, (y0, y1, x0, x1) in enumerate(page.boxes):
             cv2.rectangle(vis, (x0 + 2, y0 + 2), (x1 - 3, y1 - 3), (0, 160, 0), 3)
@@ -155,8 +183,9 @@ def main():
         recs = {r["id"]: r for r in map(json.loads, filter(str.strip, f))}
     items = {it["id"]: it for it in real_bench.load_items(root, a.set, 0, 0) if it["id"] in recs}
     page = real_bench.SETS[a.set]["kind"] == "page"
-    if page:       # OMR-NED against the **kern truth; edit kinds from musicdiff
-        with open(os.path.join(set_dir, "scores_omrned_kern.json"), encoding="utf-8") as f:
+    truth_kind = "kern" if os.path.isfile(os.path.join(set_dir, "scores_omrned_kern.json")) else "musicxml"
+    if page:       # OMR-NED against the **kern truth if the set has one, else the MusicXML; edit kinds from musicdiff
+        with open(os.path.join(set_dir, f"scores_omrned_{truth_kind}.json"), encoding="utf-8") as f:
             sc = {r["id"]: {"errors": r.get("edit") or 0, "gold": r.get("gold_syms") or 0,
                             "rate": 100.0 * (r.get("omr_ned") if r.get("omr_ned") is not None else 1.0),
                             "kinds": {k.replace(" OMR-ED", ""): v for k, v in (r.get("by_kind") or {}).items() if v}}
@@ -179,14 +208,17 @@ def main():
         if iid not in sc:
             continue
         pred_xml = os.path.join(pred_dir, iid + ".musicxml")
-        pof, bt, bp = pitch_only_f1(pred_xml if recs[iid].get("ok") else None, it["musicxml"])
+        pof, bt, bp = pitch_only_f1(pred_xml if recs[iid].get("ok") else None, it["musicxml"],
+                                    real_bench.SETS[a.set].get("staves", 2))
         f1 = notes.get(iid, 0.0)
-        cat = classify(recs[iid], f1, sc[iid]["rate"], pof, bt, bp, page)
+        mo = meter_ok(pred_xml if recs[iid].get("ok") else None, it["musicxml"],
+                      real_bench.SETS[a.set].get("staves", 2)) if page else None
+        cat = classify(recs[iid], f1, sc[iid]["rate"], pof, bt, bp, page, mo)
         cats[cat] += 1
         for k, v in sc[iid]["kinds"].items():
             toks[(cat, k.split(":")[0])] += v
         rows.append({"id": iid, "category": cat, "error_rate": round(sc[iid]["rate"], 2),
-                     "note_f1": round(f1, 3), "pitch_only_f1": round(pof, 3), "bars_truth": bt, "bars_pred": bp,
+                     "note_f1": round(f1, 3), "pitch_only_f1": round(pof, 3), "bars_truth": bt, "bars_pred": bp, "meter_ok": mo,
                      "errors": sc[iid]["errors"], "error": recs[iid].get("error"),
                      "interline": recs[iid].get("interline"), "systems_found": recs[iid].get("systems_found"),
                      "top_errors": dict(collections.Counter(sc[iid]["kinds"]).most_common(4))})
@@ -206,7 +238,7 @@ def main():
         loss["pitch_only_F1"] = round(sum(r["pitch_only_f1"] for r in read) / len(read), 4)
         loss["note_F1"] = round(sum(r["note_f1"] for r in read) / len(read), 4)
     worst = sorted(rows, key=lambda r: (-r["errors"], r["id"]))
-    out = {"items": len(rows), "metric": "OMR-NED vs kern" if page else "SER (LMX)", "categories": dict(cats.most_common()), "note_F1_loss": loss,
+    out = {"items": len(rows), "metric": f"OMR-NED vs {truth_kind}" if page else "SER (LMX)", "categories": dict(cats.most_common()), "note_F1_loss": loss,
            "errors_by_first_failure": {k: [v, round(100.0 * v / max(1, total_err), 1)] for k, v in by_cat.most_common()},
            "error_tokens_by_kind": {k: [v, round(100.0 * v / max(1, total_err), 1)] for k, v in kinds.most_common()},
            "worst": worst[:50]}
@@ -242,7 +274,7 @@ def main():
             try:
                 if page:
                     lines[2] = "the page as the reader saw it (scaled, deskewed), with the systems it found boxed in green"
-                overlay(items[r["id"]], png, lines, page_mode=page)
+                overlay(items[r["id"]], png, lines, page_mode=page, staves=real_bench.SETS[a.set].get("staves", 2))
             except Exception as e:  # noqa: BLE001
                 print(f"{r['id']}: no picture ({type(e).__name__}: {e})", file=sys.stderr)
 

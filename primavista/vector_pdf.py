@@ -1162,11 +1162,11 @@ class SystemCrop:
         """Hybrid: the network's glyphs where the PDF has characters nobody
         mapped (their boxes), and its glyph masks there; the vectors
         everywhere else."""
-        from . import net
+        from . import backends
         boxes = self.unknown_boxes()
         if not boxes:
             return dets
-        out = net.infer(model, self.image, interline=system.interline)
+        out = backends.infer(model, self.image, interline=system.interline)   # ONNX Runtime or PyTorch
         nd = _dets.from_net(out, self.image)
 
         def inside(x, y):

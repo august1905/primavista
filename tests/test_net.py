@@ -96,6 +96,24 @@ def test_decode_peaks():
     assert one[3] == pytest.approx(1.5) and one[4] == pytest.approx(1.0)
 
 
+def test_decode_class_alternatives():
+    """Each peak lists the likeliest other classes of its family at its cell
+    (a black head that may be a half head), none from other families."""
+    K, h, w = 50, 10, 10
+    heat = torch.full((h, w, K), -10.0)
+    heat[4, 4, 0] = 3.0           # notehead_black
+    heat[4, 4, 1] = 0.0           # notehead_half there too, sub-threshold
+    heat[4, 4, 9] = 2.0           # a rest class at the same cell: another family
+    reg = torch.zeros(h, w, 4)
+    det, py, px = net.decode_heat(heat, reg, [0.5] * 9 + [0.99] + [0.5] * (K - 10), return_cells=True)
+    assert [int(d[0]) for d in det] == [0]
+    names = ["notehead_%d" % k for k in range(8)] + ["rest_%d" % k for k in range(8)] + ["x%d" % k for k in range(K - 16)]
+    alts = net.alternatives(heat, py, px, torch.from_numpy(det[:, 0].astype("int64")), net.alt_families(names))
+    assert alts.shape == (1, net.N_ALTS, 2)
+    assert int(alts[0, 0, 0]) == 1 and alts[0, 0, 1] == pytest.approx(0.5)
+    assert all(int(k) in range(0, 8) or k < 0 for k in alts[0, :, 0])
+
+
 @pytest.mark.skipif(not MODEL.exists(), reason="shipped model primavista/models/reader.safetensors missing")
 def test_shipped_model_on_rendered_chunk():
     model = net.load(str(MODEL))

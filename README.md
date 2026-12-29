@@ -18,12 +18,16 @@ every bar adds up to the time signature.
     pip install .            # or ".[pdf]" to read PDFs too
 
     primavista examples/page.png -o page.musicxml
-    primavista page1.png page2.png -o piece.musicxml
+    primavista page1.png page2.png -o piece.mxl
     primavista song.pdf --staves 3 --strict --report run.json
 
-It runs on the CPU, at roughly half a second per line of music. `--keep DIR`
-also saves each line's image and a `.reader.json` with how sure it is of every
-bar and note, and other possible readings of the bars it doubts.
+The install is light: numpy, OpenCV, Pillow and ONNX Runtime (about 320 MB with
+them). PyTorch is needed only to train, or to run the network the old way
+(`pip install ".[torch]"`, `--backend torch`). It runs on the CPU: it starts
+in under 2 seconds and reads about a line of music a second with 2 threads (a
+page of five lines in 7 to 8 seconds; `PRIMAVISTA_THREADS` sets the threads).
+`--keep DIR` also saves each line's image and a `.reader.json` with how sure it
+is of every bar and note, and other possible readings of the bars it doubts.
 
 The staves of a line are found from the brace, bracket and barlines that join
 them, so a page may mix lines of 3 staves (voice and piano) and 2; `--staves N`
@@ -40,10 +44,67 @@ named that way (scans, unknown fonts) are read from pixels as before;
 against their MusicXML, notes right went from 0.93 to 0.99 (F1) and bars
 entirely right from 90% to 95%, at 2 seconds a piece instead of 15.
 
-From Python:
+## What comes out
 
-    from primavista.cli import read_files
-    read_files(["page.png"], "page.musicxml")
+The file name after `-o` picks the format:
+
+| | |
+|---|---|
+| `.musicxml`, `.xml` | MusicXML 4.0, for MuseScore, Finale, Sibelius, Dorico |
+| `.mxl` | the same, compressed (what most editors save) |
+| `.mid` | MIDI: one track per staff, with the tempo, meter and key |
+| `.json` | the report alone: pages, systems, bars, how sure it is of each bar |
+
+Every bar gets a confidence between 0 and 1. `--doubt color` paints the notes
+of the bars under `--doubt-below` (0.5) red, `--doubt words` puts a red "?"
+above them; both are plain MusicXML that editors show. Whatever the option,
+each measure has an `id` (`P1-m12`), and the file lists the doubtful ones in
+`<miscellaneous-field name="primavista-doubtful-measures">`, so an editor or a
+script can jump to them.
+
+## From Python
+
+    import primavista
+
+    score = primavista.read("page.png")             # or a PDF, bytes, an image array, a list of pages
+    for bar in score.doubtful_bars():
+        print(bar.number, bar.conf, [n.name for n in bar.notes])
+    score.save("page.mxl", doubt="color")           # or to_musicxml(), to_mxl(), to_midi(), report()
+
+    for source, result in primavista.read_many(files, workers=4):
+        ...                                         # a Score, or the exception for that file
+
+`read` takes the command line's options as keywords (`staves`, `title`,
+`pdf_mode`, `backend`, `doubt_below`, `keep`) and raises `primavista.ReadError`
+when there is no music to read. A `Score` has `systems`, `bars` (number,
+confidence, notes, where it is on the page), `notes` (pitch, onset and duration
+in quarter notes, staff, voice), `pages` (how each was read) and `warnings`.
+`read_many` reads files in separate processes.
+
+## As a service
+
+    pip install ".[service]"
+    python -m primavista.service --host 0.0.0.0 --port 8000
+
+    curl -F "files=@page1.png" -F "files=@page2.png" \
+         "http://localhost:8000/v1/read?format=mxl&doubt=color" -o piece.mxl
+
+Or with Docker: `docker build -t primavista .` and
+`docker run -p 8000:8000 --memory 4g primavista`. `POST /v1/read` takes the
+pages of one piece and answers MusicXML, MXL, MIDI or JSON (the report and the
+MusicXML); `format`, `doubt`, `doubt_below`, `staves`, `title` and `pdf_mode`
+are query parameters. The schema is in [docs/openapi.json](docs/openapi.json), and at
+`/docs` on a running server.
+
+Uploads are read in separate processes with a time limit and deleted when the
+answer is sent; nothing is kept. Files that are not images or PDFs, images too
+large to open (decompression bombs) and PDFs with too many or too large pages
+are refused before reading. The limits are environment variables:
+`PRIMAVISTA_MAX_UPLOAD_MB` (30), `PRIMAVISTA_MAX_FILES` (20), `PRIMAVISTA_MAX_PAGES`
+(30), `PRIMAVISTA_MAX_PIXELS` (60 million a page), `PRIMAVISTA_TIMEOUT` (180 s),
+`PRIMAVISTA_WORKERS` (2 reader processes), `PRIMAVISTA_THREADS` (2 threads each),
+`PRIMAVISTA_WORKER_MEMORY_MB` (4096 per reader).
+Set `PRIMAVISTA_API_KEY` to require an `X-API-Key` header.
 
 ## How good is it?
 
@@ -84,11 +145,15 @@ it has an editor. If your scans are clean, try it too.
 ## Training
 
 The network learned only from music that a program made up and drew, so nothing
-was labelled by hand. The code is in [train/](train/README.md).
+was labelled by hand. The code is in [train/](train/README.md). It trains in
+PyTorch (`pip install ".[train]"`); the reader runs an ONNX copy of the same
+weights, made with `python train/export_onnx.py` (it checks that both read
+alike). A test fails when `models/reader.onnx` was not made from
+`models/reader.safetensors`, and until then the reader falls back to PyTorch.
 
 ## Development
 
-    pip install -e ".[dev,pdf]"
+    pip install -e ".[dev,pdf,service,torch]"
     pytest
 
 ## License

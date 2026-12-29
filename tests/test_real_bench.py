@@ -152,3 +152,55 @@ def test_part_level_elements_outside_measures_are_dropped():
            '</score-partwise>')
     root = conv.normalize(ET.fromstring(xml))
     assert [c.tag for c in root.find("part")] == ["measure"]
+
+
+def test_legato_sets_rendered_images_and_submission_order(tmp_path):
+    import json
+    import real_bench
+    idx = tmp_path / "data" / "lieder" / "index.jsonl"
+    idx.parent.mkdir(parents=True)
+    rows = [{"id": f"{i:03d}", "row": i, "split": "test", "image": f"cam{i}.png", "image_rendered": f"ren{i}.png",
+             "musicxml": f"t{i}.musicxml"} for i in range(3)]
+    idx.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    cam = real_bench.load_items(str(tmp_path), "lieder_camera", 0, 0)
+    ren = real_bench.load_items(str(tmp_path), "lieder_rendered", 0, 0)
+    assert [x["image"] for x in cam] == ["cam0.png", "cam1.png", "cam2.png"]
+    assert [x["image"] for x in ren] == ["ren0.png", "ren1.png", "ren2.png"]
+    pred = tmp_path / "pred"
+    pred.mkdir()
+    (pred / "002.musicxml").write_text("<score-partwise/>", encoding="utf-8")
+    s = real_bench.write_submission("imslp_piano", list(reversed(cam)), str(pred), str(tmp_path), "run.1",
+                                    lambda m: None)
+    assert s["file"].endswith("_xml.json") and "." not in s["file"][:-len(".json")]
+    assert json.loads((tmp_path / s["file"]).read_text(encoding="utf-8")) == ["", "", "<score-partwise/>"]
+
+
+def test_max_new_reads_a_long_set_in_slices(tmp_path):
+    import types
+    import real_bench
+    items = []
+    for i in range(5):
+        p = tmp_path / f"t{i}.musicxml"
+        p.write_text('<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>', encoding="utf-8")
+        items.append({"id": f"{i:03d}", "musicxml": str(p)})
+    pred = tmp_path / "run" / "lieder_camera" / "pred"
+    a = types.SimpleNamespace(max_new=2)
+    for done in (2, 4, 5, 5):
+        recs = real_bench.read_set("truth", "lieder_camera", items, str(pred), a, None, lambda m: None)
+        assert len(recs) == done and len(list(pred.glob("*.musicxml"))) == done
+
+
+def test_analysis_bar_length_and_meter_category():
+    import realbench_analyze as an
+    bar = lambda *ev: {"staves": [{"events": list(ev)}, None]}
+    three_four = {"measures": [bar((0, 1, [60], False), (1, 2, [62], False)), bar((0, 3, [64], False)),
+                               bar((0, 0.5, [65], True), (0, 3, [65], False))]}   # grace notes don't count
+    assert an.bar_length(three_four) == 3
+    assert an.bar_length({"measures": [bar((0, 1.5, [60], False), (1.5, 1.5, [62], False))]}) == 3
+    assert an.bar_length({"measures": []}) is None
+    ok = {"ok": True}
+    # pitches right, bars counted right, but the bars fill the wrong length: the meter is the first wrong step
+    assert an.classify(ok, 0.5, 50, 0.95, 10, 10, True, meter=False) == "meter (bar length)"
+    assert an.classify(ok, 0.5, 50, 0.95, 10, 10, True, meter=True) == "rhythm"
+    assert an.classify(ok, 0.5, 50, 0.70, 10, 10, True, meter=False) == "symbols"
+    assert an.classify(ok, 0.5, 50, 0.95, 10, 10, False, meter=False) == "rhythm"   # systems: not judged

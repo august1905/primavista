@@ -1,0 +1,7 @@
+*
+!docker/requirements.txt
+!pyproject.toml
+!README.md
+!LICENSE
+!primavista/
+primavista/**/__pycache__

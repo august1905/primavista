@@ -1,0 +1,362 @@
+{
+ "components": {
+  "schemas": {
+   "Body_read_v1_read_post": {
+    "properties": {
+     "files": {
+      "description": "the pages of one piece, in order: PDFs and PNG, JPEG, TIFF, BMP or WebP images",
+      "items": {
+       "contentMediaType": "application/octet-stream",
+       "format": "binary",
+       "type": "string"
+      },
+      "title": "Files",
+      "type": "array"
+     }
+    },
+    "required": [
+     "files"
+    ],
+    "title": "Body_read_v1_read_post",
+    "type": "object"
+   },
+   "Health": {
+    "properties": {
+     "model": {
+      "additionalProperties": true,
+      "title": "Model",
+      "type": "object"
+     },
+     "readers": {
+      "title": "Readers",
+      "type": "integer"
+     },
+     "status": {
+      "title": "Status",
+      "type": "string"
+     },
+     "version": {
+      "title": "Version",
+      "type": "string"
+     }
+    },
+    "required": [
+     "status",
+     "version",
+     "readers",
+     "model"
+    ],
+    "title": "Health",
+    "type": "object"
+   },
+   "Problem": {
+    "properties": {
+     "detail": {
+      "title": "Detail",
+      "type": "string"
+     }
+    },
+    "required": [
+     "detail"
+    ],
+    "title": "Problem",
+    "type": "object"
+   }
+  },
+  "securitySchemes": {
+   "APIKeyHeader": {
+    "description": "needed when the server sets PRIMAVISTA_API_KEY (or send it as a Bearer token)",
+    "in": "header",
+    "name": "X-API-Key",
+    "type": "apiKey"
+   }
+  }
+ },
+ "info": {
+  "description": "Reads pictures of printed sheet music (images, PDFs) into MusicXML, compressed MusicXML or MIDI, with a confidence for every bar.",
+  "license": {
+   "name": "MIT"
+  },
+  "title": "Primavista",
+  "version": "0.1.0"
+ },
+ "openapi": "3.1.0",
+ "paths": {
+  "/health": {
+   "get": {
+    "description": "Liveness: the version, the reader processes alive and the model.",
+    "operationId": "health_health_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Health"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Health",
+    "tags": [
+     "service"
+    ]
+   }
+  },
+  "/v1/limits": {
+   "get": {
+    "description": "What one request may hold.",
+    "operationId": "get_limits_v1_limits_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Limits V1 Limits Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "security": [
+     {
+      "APIKeyHeader": []
+     }
+    ],
+    "summary": "Get Limits",
+    "tags": [
+     "service"
+    ]
+   }
+  },
+  "/v1/read": {
+   "post": {
+    "description": "Read the uploaded pages as one piece of music.",
+    "operationId": "read_v1_read_post",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "format",
+      "required": false,
+      "schema": {
+       "default": "musicxml",
+       "enum": [
+        "musicxml",
+        "mxl",
+        "midi",
+        "json"
+       ],
+       "title": "Format",
+       "type": "string"
+      }
+     },
+     {
+      "description": "mark doubtful bars in the MusicXML",
+      "in": "query",
+      "name": "doubt",
+      "required": false,
+      "schema": {
+       "default": "off",
+       "description": "mark doubtful bars in the MusicXML",
+       "enum": [
+        "off",
+        "color",
+        "words"
+       ],
+       "title": "Doubt",
+       "type": "string"
+      }
+     },
+     {
+      "description": "a bar under this confidence is doubtful",
+      "in": "query",
+      "name": "doubt_below",
+      "required": false,
+      "schema": {
+       "default": 0.5,
+       "description": "a bar under this confidence is doubtful",
+       "maximum": 1,
+       "minimum": 0,
+       "title": "Doubt Below",
+       "type": "number"
+      }
+     },
+     {
+      "description": "staves per system, a hint",
+      "in": "query",
+      "name": "staves",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "maximum": 8,
+         "minimum": 1,
+         "type": "integer"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "description": "staves per system, a hint",
+       "title": "Staves"
+      }
+     },
+     {
+      "in": "query",
+      "name": "title",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "maxLength": 200,
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Title"
+      }
+     },
+     {
+      "description": "born-digital PDFs: read from their vectors when they name their symbols (auto), whenever they have vector staves (vector), or always from pixels (raster)",
+      "in": "query",
+      "name": "pdf_mode",
+      "required": false,
+      "schema": {
+       "default": "auto",
+       "description": "born-digital PDFs: read from their vectors when they name their symbols (auto), whenever they have vector staves (vector), or always from pixels (raster)",
+       "enum": [
+        "auto",
+        "vector",
+        "raster"
+       ],
+       "title": "Pdf Mode",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "multipart/form-data": {
+       "schema": {
+        "$ref": "#/components/schemas/Body_read_v1_read_post"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       },
+       "application/vnd.recordare.musicxml": {},
+       "application/vnd.recordare.musicxml+xml": {},
+       "audio/midi": {}
+      },
+      "description": "the score (MusicXML, MXL or MIDI), or for format=json the report and the MusicXML",
+      "headers": {
+       "X-Primavista-Doubtful-Bars": {
+        "description": "measure numbers of the doubtful bars",
+        "schema": {
+         "type": "string"
+        }
+       },
+       "X-Primavista-Systems": {
+        "description": "systems read / found",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      },
+      "description": "bad options"
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      },
+      "description": "missing or wrong API key"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      },
+      "description": "upload, pages or pixels over the limits"
+     },
+     "415": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      },
+      "description": "not a PDF or a supported image"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      },
+      "description": "no music found, or nothing could be read"
+     },
+     "503": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      },
+      "description": "every reader busy"
+     },
+     "504": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      },
+      "description": "reading took longer than the time limit"
+     }
+    },
+    "security": [
+     {
+      "APIKeyHeader": []
+     }
+    ],
+    "summary": "Read",
+    "tags": [
+     "read"
+    ]
+   }
+  }
+ }
+}

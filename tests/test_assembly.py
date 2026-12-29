@@ -367,6 +367,86 @@ def test_unmarked_triplet_with_a_rest():
     _assert_exact(res, truth)
 
 
+def test_repeated_unmarked_triplets_set_the_inferred_meter():
+    """A system that prints no time signature, its eighths in unmarked
+    triplets four to a bar against quarters: read straight, the quarters
+    skip time and the bars come to 5.5 beats (11/8 inferred). Groups of one
+    shape share the triplet cost, and the meter is the one that reads the
+    whole system cheapest (also two thirds of the voted one). Regression:
+    OLiMPiC dev (8th rest + two beamed 8ths, one group marked "3")."""
+    for top in ("3n( r/8 D5/8 E5/8 )", "3n( C5/8 D5/8 E5/8 )"):
+        spec = _spec({"fifths": 0, "time": (4, 4), "print_time": False, "measures": [
+            {"voices": [(1, " ".join([top] * 4)), (2, "C3/4 D3/4 E3/4 F3/4")]}] * 3})
+        res, truth, _ = _read(spec, state={})
+        assert res.time == (4, 4), res.log
+        _assert_exact(res, truth)
+
+
+def test_triplet_inside_a_beam_group():
+    """An 8th and three triplet 16ths under one beam, the first group of the
+    bar marked "3" over its 16ths and the others not (or none marked): the
+    unmarked 16ths are read as triplets, not the 8th as a 16th. Regression:
+    OLiMPiC dev."""
+    for first in ("3m(", "3nm("):
+        g = " C5/8 3nm( D5/16 E5/16 D5/16 )"
+        top = "C5/8 " + first + " D5/16 E5/16 D5/16 )" + g * 3
+        spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+            {"voices": [(1, top), (2, "C3/4 D3/4 E3/4 F3/4")]}] * 2})
+        res, truth, _ = _read(spec)
+        _assert_exact(res, truth)
+
+
+def test_whole_note_between_two_moving_voices_is_a_third_voice():
+    """A held whole-note chord on a staff whose up-stem and down-stem voices
+    both move after it in the bar (the up voice entering late): it belongs
+    to neither and keeps its whole value. Regression: OLiMPiC dev, read as a
+    half note of the upper voice."""
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "E5/2 D5/2"), (2, "s/2. A3/8 C4/8"), (2, "[F2,A2]/1"), (2, "s/4 E3/4 D3/4 C3/4")]}] * 2})
+    res, truth, _ = _read(spec)
+    _assert_exact(res, truth)
+
+
+def _flat_key_spec():
+    return _spec({"fifths": -3, "time": (4, 4), "measures": [
+        {"voices": [(1, "Bb4/4 Eb5/4 Ab4/4 Bb4/4"), (2, "Eb3/4 Ab2/4 Bb2/4 Eb3/4")]}] * 2})
+
+
+def test_key_signature_two_spaces_after_the_clef():
+    """A scanned engraving leaving two spaces between the opening clef and
+    the key signature: the key is still read (it was lost when the first
+    accidental stood more than 1.6 spaces off). Regression: OLiMPiC dev,
+    whole pieces read without their key."""
+    d = toy.engrave(_flat_key_spec())
+    il = d.interline
+    x_clef = max(g.x1 for g in d.glyphs if g.cls.startswith("clef_"))
+    x_note = min(g.x0 for g in d.glyphs if g.cls.startswith("notehead"))
+    for g in d.glyphs:
+        if g.cls.startswith(("acc_", "ts_")) and x_clef < g.cx < x_note - 2 * il:
+            g.cx += 1.5 * il
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
+def test_key_signature_with_a_second_box_and_a_neighbours_sharp():
+    """A key accidental read twice (a weaker box a step off) and a sharp of
+    a neighbouring system's staff far below, in the column of the key's
+    first flat: neither cuts the key short. Regression: OLiMPiC dev, keys of
+    3 flats read as 2 or 1 and of 5 sharps as 4."""
+    from primavista.detections import Glyph
+    d = toy.engrave(_flat_key_spec())
+    il = d.interline
+    x_clef = max(g.x1 for g in d.glyphs if g.cls.startswith("clef_"))
+    flats = [g for g in d.glyphs if g.cls == "acc_flat" and g.cx > x_clef]
+    mid = sum(g.cy for g in flats) / len(flats)
+    top = sorted((g for g in flats if g.cy < mid), key=lambda g: g.cx)
+    low = sorted((g for g in flats if g.cy > mid), key=lambda g: g.cx)
+    d.glyphs.append(Glyph("acc_flat", top[1].cx - 0.1 * il, top[1].cy + 0.3 * il, top[1].w, top[1].h, 0.45))
+    d.glyphs.append(Glyph("acc_sharp", low[0].cx + 0.05 * il, low[0].cy + 7 * il, low[0].w, 2.7 * il, 0.9))
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
 def test_tuplet_number_taken_for_a_fingering_still_counts():
     """A '3' over the middle of a beamed group, past its beam, read as a
     fingering: the triplet it marks is still preferred to changing a beam."""
@@ -502,6 +582,198 @@ def test_whole_bar_rests_fill_the_bar(tmp_path):
     xml = str(tmp_path / "r.musicxml")
     musicxml.write(res, xml)
     assert 'measure="yes"' in open(xml, encoding="utf-8").read()
+
+
+def test_pickup_needs_a_printed_time_signature():
+    """A piece's first system prints its time signature: a system read alone
+    that prints none is from inside a piece, and its first bar is no cheap
+    pickup. Regression: OLiMPiC dev systems (read alone) whose whole first
+    bar read as a one-beat-short pickup."""
+    res, _, _ = _read(_spec("pickup"))
+    assert res.measures[0].solve_ctx["short_kind"] == "short_pickup" and res.measures[0].pickup
+    res, _, _ = _read(_spec("pickup", print_time=False))
+    assert res.measures[0].solve_ctx["short_kind"] == "short" and not res.measures[0].pickup
+
+
+def test_time_digit_read_as_a_tuplet_number_is_the_time_signature():
+    """The top digit of a 3/4 read as a tuplet "3" (over the 4, inside the
+    staff): it is the time signature, the meter is printed, the first bar a
+    pickup, and its 8th no triplet. Regression: OLiMPiC dev."""
+    from primavista.detections import Glyph
+    spec = _spec({"fifths": 0, "time": (3, 4), "measures": [
+        {"voices": [(1, "E5/8"), (2, "r/8")]},
+        {"voices": [(1, "A5/4 G5/4 F5/4"), (2, "C3/2 E3/4")]}]})
+    d = toy.engrave(spec)
+    tops = [g for g in d.glyphs if g.cls == "ts_3"]
+    assert len(tops) == 2
+    for g in tops:
+        d.glyphs.remove(g)
+        d.glyphs.append(Glyph("tuplet_3", g.cx, g.cy, g.w, g.h, 0.85))
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    m0 = res.measures[0]
+    assert res.time == (3, 4) and m0.pickup
+    assert all(e.tuplet is None for e in m0.events)
+
+
+def test_two_voices_stemmed_one_way_share_a_column():
+    """A bass voice far below the staff stemmed up, like the beamed 8ths
+    above it: of two up-stemmed chords in one column the lower is the
+    lower voice's (one voice sounds one chord at a time). Regression:
+    OLiMPiC dev, read as one voice, two notes dropped to fit the bar."""
+    res, truth, _ = _read(_spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "C5/1"), (2, "A3/8 C4/8 A3/8 C4/8 E3/8 A3/8 E3/8 A3/8"),
+                    (2, "r/2 C2/4+up r/8 C2/8+up")]}] * 2}))
+    _assert_exact(res, truth)
+
+
+def test_whole_note_held_while_a_later_voice_moves():
+    """A whole note alone at the bar's start, then 8ths of another voice
+    entering at its middle (stemmed down, or up): the whole note holds the
+    bar in its own voice. Regression: OLiMPiC dev, read as one voice with
+    the whole note shortened to a half."""
+    for st in ("", "+up"):
+        e8 = " ".join(p + "/8" + st for p in ("C#4", "E4", "E4", "A#4"))
+        res, truth, _ = _read(_spec({"fifths": 0, "time": (4, 4), "measures": [
+            {"voices": [(1, "C#5/1"), (1, "s/2 " + e8), (2, "A#2/4 C#3/4 C#3/2")]}] * 2}))
+        _assert_exact(res, truth)
+
+
+def test_black_head_whose_stem_is_missed_stays_in_its_voice():
+    """A quarter whose stem the network missed, alone in its column over a
+    held whole note, before up-stemmed notes: a black head is no held note,
+    it stays in the upper voice with the notes after it (only a note as
+    long as the bar goes to the other voice). Regression: bench 0039,
+    stemless heads sent to the held note's voice."""
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "G5/4+up B5/4+up D6/8+up C6/8+up B5/4+up"), (1, "E4/1"), (2, "C3/2 G2/2")]}] * 2})
+    d0 = toy.engrave(spec)
+    il = d0.interline
+    stem = d0.masks["stem"].copy()
+    heads = [g for g in d0.glyphs if g.cls == "notehead_black" and g.cy < d0.masks["stem"].shape[0] / 2]
+    for b in range(2):
+        g = sorted(heads, key=lambda q: q.cx)[b * 5 + 1]
+        stem[int(g.cy - 4.5 * il):int(g.cy + il), int(g.cx - il):int(g.cx + 1.2 * il)] = 0
+    d = _engrave_with(spec, stem=stem)
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    # the first guess already (the flip search undoes a wrong one only when
+    # the rest of the bar is clean)
+    m = res.measures[0]
+    chains = a._voice_chains(m)
+    b5 = [e for e in m.events if e.kind == "chord" and e.staff == 1 and not e.stem and e.notes[0].head == "black"]
+    d6 = [e for e in m.events if e.kind == "chord" and e.staff == 1 and e.stem == "up" and e.x > b5[0].x]
+    assert b5 and d6
+    assert any(b5[0] in ch and d6[0] in ch for ch in chains)
+
+
+def test_bar_long_chord_before_a_chord_stemmed_its_way_is_a_third_voice():
+    """A dotted half held through a 3/4 bar (stem down) and a chord stemmed
+    down entering on beat 3 under a moving melody: one voice cannot sound
+    the second while it holds, so the held chord is a voice of its own.
+    Regression: OLiMPiC dev, the held chord cut to a half."""
+    res, truth, _ = _read(_spec({"fifths": 0, "time": (3, 4), "measures": [
+        {"voices": [(1, "E6/4 D6/4 C#6/4"), (1, "[G5,Bb5]/2."), (1, "s/2 [G4,Bb4,E5]/4"),
+                    (2, "[G3,Bb3,E4]/2 r/4")]}] * 2}))
+    _assert_exact(res, truth)
+
+
+def test_ledger_notes_counted_on_their_ledger_lines():
+    """Ledger lines drawn a little wider apart than the staff lines (a
+    scan): a head on its ledger line, or hanging below one, gets its step
+    from the lines, not from the staff's spacing carried on (which puts it
+    half a step off). Regression: OLiMPiC dev, C4 read as B3, G1 as F1."""
+    import numpy as np
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "C4/4 E5/4 C4/4 B3/4"), (2, "G1/2 C3/2")]}] * 2})
+    d0 = toy.engrave(spec)
+    il = d0.interline
+    sh = int(round(0.3 * il))
+    rows = np.where(d0.masks["staff_line"].sum(1) > 0.5 * d0.masks["staff_line"].shape[1])[0]
+    lines = []
+    for r in rows:
+        if not lines or r - lines[-1][-1] > 1:
+            lines.append([r])
+        else:
+            lines[-1].append(r)
+    ys = [int(np.mean(ln)) for ln in lines]
+    assert len(ys) == 10
+    bands = [(ys[4] + int(0.5 * il), ys[5] - int(0.5 * il)), (ys[9] + int(0.5 * il), d0.masks["staff_line"].shape[0] - sh)]
+    led = d0.masks["ledger_line"].copy()
+    for a, b in bands:
+        led[a + sh:b + sh] = d0.masks["ledger_line"][a:b]
+        led[a:a + sh] = 0
+    d = _engrave_with(spec, ledger_line=led)
+    for g in d.glyphs:
+        if g.cls.startswith("notehead") and any(a <= g.cy < b for a, b in bands):
+            g.cy += sh
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
+def test_tuplet_number_read_twice_keeps_its_surer_digit():
+    """A sextuplet's 6 also detected, weaker, as a 5 at the same place: the
+    5 is dropped, not given five of the six 16ths (the sixth then read as a
+    plain 16th and the five as a quintuplet). Regression: OLiMPiC dev."""
+    from primavista import detections as _d
+    six = "6:4( G4/16 B4/16 D5/16 G4/16 B4/16 D5/16 )"
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, six + " " + six), (2, "G3/4 F3/4")]}] * 2})
+    d = toy.engrave(spec)
+    sixes = [g for g in d.glyphs if g.cls == "tuplet_6"]
+    assert len(sixes) == 4
+    for g in sixes:
+        g.score = 0.7
+        d.glyphs.insert(0, _d.Glyph("tuplet_5", g.cx, g.cy, g.w, g.h, 0.47))
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
+def test_tuplet_number_between_the_staves_goes_to_the_group_it_counts():
+    """A bass triplet of 8ths (stems up, its 3 above the beam, between the
+    staves) under a treble 16th-8th-16th stemmed down, whose beam ends a
+    little nearer the 3: the number belongs to the group whose values make
+    three units, not to the nearest. Regression: bench 0211, the treble read
+    as a triplet."""
+    def v(notes, d):
+        return " ".join(t if t in ("3(", ")") or t.startswith("r/") else t + d for t in notes.split())
+    top = v("F5/8 A5/8 r/8 B5/8 G5/8 F5/16 G5/16 B5/16 E5/8 C5/16", "+down")
+    bass = v("E3/8 B3/16 G3/16 B3/8 G3/8 B3/8 G3/16 E3/16 3( B3/8 E3/8 B3/8 )", "+up")
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [{"voices": [(1, top), (2, bass)]}] * 2})
+    d = toy.engrave(spec)
+    nums = [g for g in d.glyphs if g.cls == "tuplet_3"]
+    assert len(nums) == 2
+    for g in nums:
+        # treble stem ends at 270, bass beam at 350: 30 and 50 px away
+        g.cy = 300.0
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    # (read right even with the number on the treble: its three 8ths are
+    # also offered as an unmarked triplet; the hint itself must be the bass's)
+    m = res.measures[0]
+    hints = a._tuplet_hints(m, [e for e in m.events if not e.measure_rest])
+    assert [h.staff for h in hints] == [2] and len(hints[0].events) == 3
+
+
+def test_first_head_pushed_right_by_its_accidental_starts_the_bar():
+    """A treble dotted half with a sharp on the first beat, its head 1.3
+    spaces right of the bass's first quarter rest (set under the sharp):
+    it sounds with that rest, not after it. Regression: a vector-PDF page,
+    the dotted half dropped (or the bass rests misplaced)."""
+    spec = _spec({"fifths": 0, "time": (3, 4), "measures": [
+        {"voices": [(1, "A4/4 B4/4 C5/4"), (2, "C3/4 [F3,A3]/4 r/4")]},
+        {"voices": [(1, "F#5/2."), (2, "r/4 r/4 r/4")]}]})
+    d = toy.engrave(spec)
+    il = d.interline
+    head = [g for g in d.glyphs if g.cls == "notehead_half"][0]
+    sharp = [g for g in d.glyphs if g.cls == "acc_sharp" and not getattr(g, "keysig", False)
+             and abs(g.cy - head.cy) < il][0]
+    rest = min((g for g in d.glyphs if g.cls == "rest_quarter" and g.cx > sharp.cx - 3 * il),
+               key=lambda g: g.cx)
+    rest.cx = head.cx - 1.3 * il
+    assert sharp.x0 <= rest.cx + 0.3 * il
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
 
 
 def test_pickup_bar(tmp_path):
@@ -895,6 +1167,84 @@ def test_beams_cut_off_just_below_a_staff_are_still_counted_for():
     d.image = d.image.copy()
     d.image[cut:] = 255
     d.glyphs = [g for g in d.glyphs if g.cy < cut]
+    res, _, a = assemble.assemble(d)
+    assert any(abs(c - cut) <= 3 for c in a.cut_rows), a.cut_rows
+    bass = [n for n in _notes(res, 0) if n[3] == 2]
+    assert [n[1] for n in bass] == [F(1, 4)] * 8, bass
+
+
+def test_beams_sliced_by_the_cut_do_not_set_the_beam_thickness():
+    """The band edge slices a bass staff of 16ths through its inner beam:
+    each bass stem keeps half a beam. Those thin runs outnumber the treble's
+    whole beams, so taken for the beam thickness they made each treble beam
+    count twice (two beams read as four: 64ths). Runs a cut slices are left
+    out of the thickness. Regression: bench 0128 (perfect detections: 30
+    notes wrong)."""
+    spec = _spec({"fifths": 0, "time": (3, 4), "measures": [
+        {"voices": [(1, "C5/16 D5/16 E5/16 F5/16 G5/2"),
+                    (2, "D3/16 E3/16 D3/16 C3/16 D3/16 E3/16 D3/16 C3/16 D3/16 E3/16 D3/16 C3/16")]}]})
+    d = toy.engrave(spec)
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    bass = [s for s in a.stems if s.heads and s.heads[0][0].staff == 1]
+    col = d.masks["beam"][:, int(bass[0].x) - 1:int(bass[0].x) + 2].max(1) > 0.5
+    rows = np.nonzero(col)[0]
+    rows = rows[rows > bass[0].y0]
+    runs = np.split(rows, np.nonzero(np.diff(rows) > 1)[0] + 1)
+    inner = runs[0]                         # down stems: the inner beam is the upper one
+    cut = int(inner[len(inner) // 2])       # through the middle of the inner beam
+    masks = {k: v.copy() for k, v in d.masks.items()}
+    for v in masks.values():
+        v[cut:] = 0
+    d = _engrave_with(spec, **masks)
+    d.image = d.image.copy()
+    d.image[cut:] = 255
+    d.glyphs = [g for g in d.glyphs if g.cy < cut]
+    res, _, a = assemble.assemble(d)
+    treble = [n for n in _notes(res, 0) if n[3] == 1]
+    assert [n[1] for n in treble] == [F(1, 4)] * 4 + [F(2)], treble
+    bass = [n for n in _notes(res, 0) if n[3] == 2]
+    assert [n[1] for n in bass] == [F(1, 4)] * 12, bass
+
+
+def test_head_takes_the_stem_it_lies_on_not_one_ending_above_it(monkeypatch):
+    """Staves close together: the treble's down stems end just above the
+    bass's high notes, whose own stems sit in the same column. A bass head
+    within reach of both stems' lines takes the one it lies on (the bass
+    stem), not the treble stem ending above it (which made a two-staff chord
+    of the column and left the bass stem headless). Regression: bench 0033
+    (perfect detections: 21 notes wrong)."""
+    monkeypatch.setattr(toy, "GAP", 4.5)
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "A4/16 B4/16 C5/16 B4/16 r/4 r/2"), (2, "D4/16 E4/16 D4/16 E4/16 r/4 r/2")]}]})
+    res, truth, _ = _read(spec)
+    _assert_exact(res, truth)
+
+
+def test_specks_do_not_hide_a_band_cut():
+    """Scan specks dot the blank margin past a band cut that sliced every
+    bass beam away: the image never turns blank, so the cut went unseen
+    and the 16ths read as quarters. Specks (ink blobs smaller than a third
+    of a space) are ignored when looking for the cut. Regression: bench 0220
+    (6 notes)."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, "C5/2"), (2, "D3/16 E3/16 D3/16 C3/16 D3/16 E3/16 D3/16 C3/16")]}]})
+    d = toy.engrave(spec)
+    lines = d.masks["staff_line"]
+    cut = int(np.nonzero(lines[:, lines.shape[1] // 2] > 0.5)[0].max()) + 1
+    masks = {k: v.copy() for k, v in d.masks.items()}
+    for v in masks.values():
+        v[cut:] = 0
+    img = d.image.copy()
+    img[cut:] = 255
+    rng = np.random.default_rng(0)
+    H, W = img.shape[:2]
+    for y in range(cut + 3, H - 2, 3):
+        for x in rng.choice(W - 2, size=max(1, W // 150), replace=False):
+            img[y:y + 2, x:x + 2] = 0
+    glyphs = [g for g in d.glyphs if g.cy < cut]
+    d = _engrave_with(spec, **masks)
+    d.image, d.glyphs = img, glyphs
     res, _, a = assemble.assemble(d)
     assert any(abs(c - cut) <= 3 for c in a.cut_rows), a.cut_rows
     bass = [n for n in _notes(res, 0) if n[3] == 2]

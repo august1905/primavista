@@ -27,6 +27,11 @@ and the beam keeps the cheapest. The best final state is the reading; the
 next distinct ones are alternatives and the gap is the bar's confidence.
 
 Durations are exact integers (TPQ ticks per quarter) so sums never drift.
+
+Costs are weights x named features (primavista/costs.py): each Solution
+carries the features it was charged (Solution.features), so the weights can
+be learned. `force` restricts events to given onsets / durations (forced
+decoding: is the true reading reachable, and what does it cost?).
 """
 from __future__ import annotations
 
@@ -35,9 +40,24 @@ import math
 import time
 from fractions import Fraction as F
 
-TPQ = 80640            # ticks per quarter: 128th notes, double dots, tuplets 3/5/7/9 exact
+from . import costs as _costs
 
-# costs (negative log-likelihood-ish units)
+TPQ = 80640            # ticks per quarter: 128th notes, double dots, tuplets 3/5/7/9 exact
+_ODD = TPQ // (TPQ & -TPQ)   # a duration of plain (not tuplet) values is a multiple of TPQ's odd part
+
+
+def _written(d, wt=None):
+    """The written value spacing goes by: d itself when plain, else wt if
+    known, else the plain power-of-two value at or above d (a triplet 16th's
+    sounding 1/6 quarter is written as a 16th)."""
+    if d % _ODD == 0:
+        return d
+    if wt:
+        return wt
+    return TPQ * 2.0 ** math.ceil(math.log2(d / TPQ) - 1e-9)
+
+# the hand-set costs (negative log-likelihood-ish units); the solver reads
+# the weights in force from costs.py (these are their hand values)
 C_COLUMN = 10.0        # same column, different onsets
 C_FAR_SAME = 6.0       # far apart, same onset
 C_NEAR_SAME = 0.8      # near (pushed-aside head), same onset
@@ -53,6 +73,16 @@ C_PUSHED = 0.3         # reading a pushed-aside head in its partner's column
 # search work (states expanded + 4 per lookahead) after which a bar's beam is
 # narrowed: ~0.25 s of one core; the largest val bar needs ~90k
 WORK_BUDGET = 150_000
+# a bar whose best reading costs more than WIDEN_AT (or has none) is searched
+# again with a WIDEN times wider beam (and work budget); the cheaper readings
+# of both are kept. Regression: bench 0075 (30 events: the beam of 96 lost
+# the true reading, cost 7.9, and returned one costing 17.9)
+WIDEN_AT = 4.0
+WIDEN = 4
+# room after two neighbours of a voice (log2 of the ratio): below SPACE_EQUAL
+# it counts as equal, above SPACE_ORDER as clearly more
+SPACE_EQUAL = 0.15
+SPACE_ORDER = 0.35
 
 
 def ticks(q):
@@ -63,21 +93,26 @@ def ticks(q):
 
 class GroupOpt:
     """One option for a tuplet group: ratio (sounding/written), tuplet
-    (actual, normal) or None, cost."""
-    __slots__ = ("ratio", "tuplet", "cost", "num", "den")
+    (actual, normal) or None, cost; feat: its cost's features ({name:
+    value}, see costs.py), cost = w . feat when given."""
+    __slots__ = ("ratio", "tuplet", "cost", "num", "den", "feat")
 
-    def __init__(self, ratio, tuplet, cost):
+    def __init__(self, ratio, tuplet, cost=None, feat=None):
         self.ratio = F(ratio)
         self.tuplet = tuplet
-        self.cost = cost
+        self.feat = tuple((feat or {}).items()) if isinstance(feat, dict) else tuple(feat or ())
+        self.cost = _costs.cost(self.feat) if cost is None else cost
         self.num, self.den = self.ratio.numerator, self.ratio.denominator
 
 
 class SEvent:
-    """Solver view of an event."""
-    __slots__ = ("idx", "chain", "x", "cands", "group", "staff", "ev", "next_x", "is_rest", "drop_cost", "x_alt")
+    """Solver view of an event. cfeat: per candidate, the features of its
+    cost (a tuple of (name, value)); drop_feat: those of dropping it."""
+    __slots__ = ("idx", "chain", "x", "cands", "group", "staff", "ev", "next_x", "is_rest", "drop_cost", "x_alt",
+                 "cfeat", "drop_feat")
 
-    def __init__(self, idx, chain, x, cands, group, staff, ev=None, is_rest=False, drop_cost=None, x_alt=None):
+    def __init__(self, idx, chain, x, cands, group, staff, ev=None, is_rest=False, drop_cost=None, x_alt=None,
+                 cfeat=None, drop_feat=None):
         self.idx, self.chain, self.x, self.cands = idx, chain, x, cands   # cands: [(written ticks, cost)]
         self.group, self.staff, self.ev = group, staff, ev
         self.next_x = None
@@ -86,10 +121,12 @@ class SEvent:
         # a head pushed aside (a second / unison against another voice's head,
         # maybe past its dot): it may sound in that head's column instead
         self.x_alt = x_alt
+        self.cfeat = cfeat
+        self.drop_feat = drop_feat
 
 
 class Solution:
-    def __init__(self, cost, onsets, durs, choice, ratios, length, details):
+    def __init__(self, cost, onsets, durs, choice, ratios, length, details, features=None):
         self.cost = cost
         self.onsets = onsets        # per event idx: ticks
         self.durs = durs            # per event idx: sounding ticks (0: dropped)
@@ -97,20 +134,54 @@ class Solution:
         self.ratios = ratios        # per group: option index
         self.length = length        # ticks
         self.details = details      # list of str (what was charged)
+        self.features = features if features is not None else {}   # {name: value}: cost = w . features
 
     def signature(self):
         return (tuple(sorted(self.onsets.items())), tuple(sorted(self.durs.items())))
 
 
-def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, beam=96, per_key=3,
+def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=96, per_key=3,
           n_alt=3, chain_staff=None, anchored=None, max_len=None, time_budget=2.0, beat=None,
-          work_budget=WORK_BUDGET):
+          work_budget=WORK_BUDGET, short_kind="short", force=None, weights=None, widen_at=WIDEN_AT):
+    """See _solve; a bar read at a cost above widen_at (None: never) is
+    searched again with a wider beam."""
+    kw = dict(L_nom=L_nom, il=il, short_cost=short_cost, per_key=per_key, n_alt=n_alt, chain_staff=chain_staff,
+              anchored=anchored, max_len=max_len, time_budget=time_budget, beat=beat, short_kind=short_kind,
+              force=force, weights=weights)
+    out = _solve(events, n_chains, groups, beam=beam, work_budget=work_budget, **kw)
+    if widen_at is None or (out and out[0].cost <= widen_at):
+        return out
+    wide = _solve(events, n_chains, groups, beam=beam * WIDEN, work_budget=work_budget * WIDEN, **kw)
+    merged, seen = [], set()
+    for sol in sorted(wide + out, key=lambda s_: s_.cost):
+        sig = sol.signature()
+        if sig not in seen:
+            seen.add(sig)
+            merged.append(sol)
+    return merged[:n_alt + 1]
+
+
+def _solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=96, per_key=3,
+           n_alt=3, chain_staff=None, anchored=None, max_len=None, time_budget=2.0, beat=None,
+           work_budget=WORK_BUDGET, short_kind="short", force=None, weights=None):
     """events: [SEvent] (any order); groups: {gid: [GroupOpt]}; L_nom: bar
     length in ticks or None (unknown). anchored[c]: chain c starts on the
-    downbeat (else it may enter late). Returns [Solution] best first (may be
-    empty only if there are no events)."""
+    downbeat (else it may enter late). short_kind: the charge for a bar
+    shorter than L_nom ("short", "short_pickup" or "short_edge"; short_cost
+    overrides its weight). force: {event idx: (onset or None, sounding
+    ticks or None, 0 = dropped)}: only readings that agree. weights: the
+    costs' weights (default: costs.weights()). Returns [Solution] best first
+    (empty if there are no events, or nothing satisfies force)."""
     if not events:
         return []
+    w = weights or _costs.weights()
+    W_COL, W_FAR, W_NEAR, W_PUSH = w["column"], w["far_same"], w["near_same"], w["pushed"]
+    W_CTUP = w["column_tuplet"]
+    W_GAP, W_LATE = w["gap"], w["late"]
+    W_SEQ, W_SORD = w.get("space_equal", 0.0), w.get("space_order", 0.0)
+    if short_cost is None:
+        short_cost = w[short_kind]
+    force = force or {}
     order = sorted(events, key=lambda e: (e.x, e.chain))
     by_chain = {}
     for e in order:
@@ -133,9 +204,11 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, bea
             group_last[e.group] = k
     grid = _grid(order)
     heur = _Lookahead(order, by_chain, chain_ids, groups, Lmax)
+    F_GAP, F_LATE, F_PUSH = (("gap", 1),), (("late", 1),), (("pushed", 1),)
 
     # state: (cost, cur tuple, lastx tuple, lastt tuple, ratios frozenset-ish tuple, back)
-    # back: (parent_back, event idx, onset, dur, cand idx, group option idx or None, charge str)
+    # back: (parent_back, event idx, onset, dur, cand idx, group option idx or None, charge str,
+    #        features charged at this step (cand features apart))
     states = [(0.0, (None,) * nC, (None,) * nC, (None,) * nC, (), None)]
     t_start = time.perf_counter()
     work = 0
@@ -143,13 +216,17 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, bea
         ci = cpos[e.chain]
         new = {}
         hcache = {}
+        fz = force.get(e.idx)
+        ft, fd = fz if fz is not None else (None, None)
         cands_k = list(enumerate(e.cands))
         if e.drop_cost is not None:
             cands_k.append((-1, (0, e.drop_cost)))
-        xs = [(e.x, 0.0)] if e.x_alt is None else [(e.x, 0.0), (e.x_alt, C_PUSHED)]
+        if fd is not None:
+            cands_k = [(qi, wc) for qi, wc in cands_k if (qi < 0) == (fd == 0)]
+        xs = [(e.x, 0.0)] if e.x_alt is None else [(e.x, 0.0), (e.x_alt, W_PUSH)]
         for st, (ex, xcost) in ((st, xx) for st in states for xx in xs):
             cost0, cur, lastx, lastt, rat, back = st
-            # ---- onset options
+            # ---- onset options: (onset, cost, why, features)
             opts = []
             partner = None
             for j in range(nC):
@@ -159,40 +236,43 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, bea
                     if partner is None or lastt[j] > partner:
                         partner = lastt[j]
             if cur[ci] is not None:
-                opts.append((cur[ci], 0.0, ""))
+                opts.append((cur[ci], 0.0, "", ()))
                 if partner is not None and partner > cur[ci]:
-                    opts.append((partner, C_GAP, "gap"))
+                    opts.append((partner, W_GAP, "gap", F_GAP))
                 elif partner is None and any(
                         j != ci and lastx[j] is not None and lastt[j] == cur[ci] and ex - lastx[j] > loose
                         for j in range(nC)):
                     # where the chain's time has got to, another voice sits far
                     # left: the voice paused (an unprinted rest); its time from x
-                    for t_, c_, _ in _late_options(e, ci, cur, lastx, lastt, by_chain, cpos, grid, Lmax, beat,
-                                                  x=ex, tight=tight):
+                    for t_, c_, _, f_ in _late_options(e, ci, cur, lastx, lastt, by_chain, cpos, grid, Lmax, beat,
+                                                       x=ex, tight=tight, w=w):
                         if t_ > cur[ci]:
-                            opts.append((t_, c_ - C_LATE + C_GAP, "gap"))
+                            opts.append((t_, c_ - W_LATE + W_GAP, "gap", F_GAP + f_[1:]))
                 if L_nom and e.group is None and by_chain[e.chain][-1] is e and partner is None:
                     # the voice's last note ending on the barline after an
                     # unprinted rest (rather than the voice ending early)
                     seen_t = {o[0] for o in opts}
-                    for w, _cc in e.cands:
-                        t_ = L_nom - w
-                        if w > 0 and t_ > cur[ci] and t_ not in seen_t and t_ % grid == 0:
+                    for w_, _cc in e.cands:
+                        t_ = L_nom - w_
+                        if w_ > 0 and t_ > cur[ci] and t_ not in seen_t and t_ % grid == 0:
                             seen_t.add(t_)
-                            opts.append((t_, C_GAP, "gap"))
+                            opts.append((t_, W_GAP, "gap", F_GAP))
             elif anchored.get(e.chain, True):
-                opts.append((0, 0.0, ""))
+                opts.append((0, 0.0, "", ()))
                 if partner is not None and partner > 0:
-                    opts.append((partner, C_LATE, "late"))
+                    opts.append((partner, W_LATE, "late", F_LATE))
             else:
                 if partner is not None:
-                    opts.append((partner, C_LATE if partner > 0 else 0.0, "late" if partner > 0 else ""))
+                    opts.append((partner, W_LATE, "late", F_LATE) if partner > 0 else (partner, 0.0, "", ()))
                 else:
                     opts.extend(_late_options(e, ci, cur, lastx, lastt, by_chain, cpos, grid, Lmax, beat,
-                                               x=ex, tight=tight))
-            for t, oc, why in opts:
+                                              x=ex, tight=tight, w=w))
+            for t, oc, why, ofeat in opts:
+                if ft is not None and t != ft:
+                    continue
                 # ---- consistency with the last event of every other chain
                 pc = 0.0
+                n_col = n_near = n_far = n_ctup = 0
                 ok = True
                 for j in range(nC):
                     if j == ci or lastx[j] is None:
@@ -200,8 +280,18 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, bea
                     dx = ex - lastx[j]
                     tf = lastt[j]
                     if abs(dx) <= tight:
-                        if t != tf:
-                            pc += C_COLUMN
+                        if (t != tf and (t % _ODD or tf % _ODD) and abs(t - tf) <= TPQ // 4
+                                and (t - tf) * dx > 0 and abs(dx) >= 0.2 * il):
+                            # a tuplet against plain values: onsets a fraction
+                            # of a beat apart, in order and visibly apart (not
+                            # stacked in one column), sit nearly in one
+                            # column (a triplet 8th a 12th of a beat after a
+                            # 16th, a head's width to its right)
+                            pc += W_CTUP
+                            n_ctup += 1
+                        elif t != tf:
+                            pc += W_COL
+                            n_col += 1
                     elif dx < 0:
                         # (a pushed head read in its partner's column, left of
                         # an event already placed) the event to the right is later
@@ -209,22 +299,36 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, bea
                             ok = False
                             break
                         if t == tf:
-                            pc += C_NEAR_SAME
+                            pc += W_NEAR
+                            n_near += 1
                     elif dx <= loose:
                         if t < tf:
                             ok = False
                             break
                         if t == tf:
-                            pc += C_NEAR_SAME
+                            pc += W_NEAR
+                            n_near += 1
                     else:
                         if t < tf:
                             ok = False
                             break
                         if t == tf:
-                            pc += C_FAR_SAME
+                            pc += W_FAR
+                            n_far += 1
                     # a chain whose next event lies right of e must not reach it before t
                 if not ok:
                     continue
+                fstep = ofeat
+                if n_col:
+                    fstep = fstep + (("column", n_col),)
+                if n_ctup:
+                    fstep = fstep + (("column_tuplet", n_ctup),)
+                if n_near:
+                    fstep = fstep + (("near_same", n_near),)
+                if n_far:
+                    fstep = fstep + (("far_same", n_far),)
+                if xcost:
+                    fstep = fstep + F_PUSH
                 # ---- tuplet group ratio
                 g = e.group
                 gopts = [(None, None, 0.0, rat)]
@@ -239,21 +343,45 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, bea
                                  for gi, go in enumerate(groups[g])]
                     else:
                         gopts = [(have, groups[g][have], 0.0, rat)]
+                # ---- spacing against the voice's previous event: (its
+                # sounding ticks, log2 of the room after e over the room after it)
+                sp_prev = None
+                if cur[ci] is not None and lastx[ci] is not None and t == cur[ci] and e.next_x is not None:
+                    room_p, room_e = ex - lastx[ci], e.next_x - ex
+                    if room_p > 0 and room_e > 0 and cur[ci] > lastt[ci]:
+                        sp_prev = (cur[ci] - lastt[ci], math.log2(room_e / room_p))
                 for gi, go, gcost, rat2 in gopts:
                     # drop closed groups from the key
                     rkey = tuple((gg, oo) for gg, oo in rat2 if group_last.get(gg, -1) > k)
-                    for qi, (w, cc) in cands_k:
+                    f2 = fstep + go.feat if gcost and go is not None else fstep
+                    for qi, (wt, cc) in cands_k:
                         if qi >= 0 and go is not None:
-                            d = w * go.num
+                            d = wt * go.num
                             if d % go.den:
                                 continue
                             d //= go.den
                         else:
-                            d = w
+                            d = wt
+                        if fd is not None and qi >= 0 and d != fd:
+                            continue
                         end = t + d
                         if end > Lmax:
                             continue
                         c = cost0 + oc + pc + gcost + cc + xcost
+                        f3 = f2
+                        if sp_prev is not None and qi >= 0 and d > 0:
+                            # tuplets are spaced by their written values (an
+                            # 8th and three triplet 16ths often all a space
+                            # apart): a tuplet reading is charged as the plain
+                            # one it is written as, neither more nor less
+                            rd = math.log2(_written(d, wt) / _written(sp_prev[0]))
+                            rs = sp_prev[1]
+                            if rd and abs(rs) < SPACE_EQUAL:
+                                c += W_SEQ * abs(rd)
+                                f3 = f2 + (("space_equal", abs(rd)),)
+                            elif (rs > SPACE_ORDER and rd < 0) or (rs < -SPACE_ORDER and rd > 0):
+                                c += W_SORD * abs(rd)
+                                f3 = f2 + (("space_order", abs(rd)),)
                         if qi < 0:   # dropped (a false detection): the chain does not advance
                             if xcost:
                                 continue
@@ -264,7 +392,7 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, bea
                             lt2 = lastt[:ci] + (t,) + lastt[ci + 1:]
                         key = (cur2, lx2, lt2, rkey)
                         b2 = (back, e.idx, t, d if qi >= 0 else 0, qi, (g, gi) if g is not None else None,
-                              why)
+                              why, f3)
                         lst = new.get(key)
                         hv = hcache.get(key)
                         if hv is None:
@@ -292,22 +420,26 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, bea
             states = states[:8]
     # ---- final: bar length and completeness
     finals = []
+    W_EARLY, W_INCOMPLETE = w["early_end"], w["staff_incomplete"]
     for cost0, cur, lastx, lastt, rat, back in states:
         ends = [c for c in cur if c is not None]
         L = max(ends) if ends else 0
         c = cost0
         det = []
+        fin = []
         if L_nom:
             if L < L_nom:
                 c += short_cost
                 det.append("short bar")
+                fin.append((short_kind, 1))
             Lb = L
         else:
             Lb = L
         for ci, cend in enumerate(cur):
             if cend is not None and cend < Lb:
-                c += C_EARLY_END
+                c += W_EARLY
                 det.append("voice ends early")
+                fin.append(("early_end", 1))
         if chain_staff:
             staves = {}
             for ci, cend in enumerate(cur):
@@ -317,22 +449,33 @@ def solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=C_SHORT, bea
                 staves[s] = staves.get(s, False) or cend == Lb
             for s, okk in staves.items():
                 if not okk:
-                    c += C_STAFF_INCOMPLETE
+                    c += W_INCOMPLETE
                     det.append(f"staff {s} incomplete")
-        finals.append((c, Lb, back, rat, det))
+                    fin.append(("staff_incomplete", 1))
+        finals.append((c, Lb, back, rat, det, fin))
     finals.sort(key=lambda f: f[0])
     out, seen = [], set()
-    for c, Lb, back, rat, det in finals:
+    ev_of = {e.idx: e for e in events}
+    for c, Lb, back, rat, det, fin in finals:
         onsets, durs, choice = {}, {}, {}
+        feats = {}
+        for k_, v_ in fin:
+            feats[k_] = feats.get(k_, 0) + v_
         b = back
         whys = []
         while b is not None:
-            parent, idx, t, d, qi, gsel, why = b
+            parent, idx, t, d, qi, gsel, why, fst = b
             onsets[idx], durs[idx], choice[idx] = t, d, qi
             if why:
                 whys.append(why)
+            for k_, v_ in fst:
+                feats[k_] = feats.get(k_, 0) + v_
+            se = ev_of[idx]
+            cf = (se.drop_feat if qi < 0 else (se.cfeat[qi] if se.cfeat else None)) or ()
+            for k_, v_ in cf:
+                feats[k_] = feats.get(k_, 0) + v_
             b = parent
-        sol = Solution(c, onsets, durs, choice, dict(rat), Lb, det + whys)
+        sol = Solution(c, onsets, durs, choice, dict(rat), Lb, det + whys, feats)
         sig = sol.signature()
         if sig in seen:
             continue
@@ -443,14 +586,17 @@ def _grid(order):
     return max(u, TPQ // 32)
 
 
-def _late_options(e, ci, cur, lastx, lastt, by_chain, cpos, grid, Lmax, beat=None, x=None, tight=None):
+def _late_options(e, ci, cur, lastx, lastt, by_chain, cpos, grid, Lmax, beat=None, x=None, tight=None, w=None):
     """Onsets for the first event of a chain that enters late, with no event
     of another chain in its column: every metrical position between the
     times of the neighbouring columns (left, right), costed by its distance
     to the time interpolated from x and by its metrical level (a beat is
     likelier than an off-beat sixteenth). x: where the event is read (its
     own x, or the column of the head that pushed it aside); the next event
-    of another chain in that column (not placed yet) gives its time."""
+    of another chain in that column (not placed yet) gives its time.
+    Returns [(onset, cost, why, features)]."""
+    w = w or _costs.weights()
+    W_LATE, W_NEAR, W_DIST, W_LVL = w["late"], w["near_same"], w["late_dist"], w["late_level"]
     ex = e.x if x is None else x
     pts = []
     same = []
@@ -489,9 +635,23 @@ def _late_options(e, ci, cur, lastx, lastt, by_chain, cpos, grid, Lmax, beat=Non
     while v < tr:
         cands.append(v)
         v += step
-    head = [(t, C_LATE, "late") for t in sorted(set(same))]
+    head = [(t, W_LATE, "late", (("late", 1),)) for t in sorted(set(same))]
+    if tight is not None and xr is not None and 0 < xr - ex <= 2 * tight and tr < Lmax and tr not in same:
+        # set up to a head width left of the next column (beside a chord's
+        # accidental or its second): it may sound with that column.
+        # Regression: OLiMPiC dev, a half note of a second voice 1 space
+        # left of the chord it sounds with, only offered the beat before
+        head.append((tr, W_LATE + W_NEAR, "late", (("late", 1), ("near_same", 1))))
+    if tight is not None and 0 < ex - xl <= 2 * tight and tl not in same and tl not in [h[0] for h in head]:
+        # set up to a head width right of the column before it (a rest of
+        # another staff in that column sits a little left of the heads): it
+        # may sound with that column. Regression: OLiMPiC dev, a bass half
+        # note starting the bar a space right of the treble's eighth rest,
+        # read a sixteenth late
+        head.append((tl, W_LATE + W_NEAR, "late", (("late", 1), ("near_same", 1))))
     if not cands:
-        return head + [(tl, C_LATE + C_NEAR_SAME, "late")]
+        return head + ([] if tl in [h[0] for h in head] else
+                       [(tl, W_LATE + W_NEAR, "late", (("late", 1), ("near_same", 1)))])
     span = max(1, tr - tl)
     b = beat or TPQ
     out = []
@@ -504,6 +664,8 @@ def _late_options(e, ci, cur, lastx, lastt, by_chain, cpos, grid, Lmax, beat=Non
             lvl = 0.6
         else:
             lvl = 0.9
-        out.append((v, C_LATE + 2.0 * abs(v - est) / span + lvl, "late"))
+        dist = abs(v - est) / span
+        out.append((v, W_LATE + W_DIST * dist + W_LVL * lvl, "late", (("late", 1), ("late_dist", dist),
+                                                                         ("late_level", lvl))))
     out.sort(key=lambda t: t[1])
-    return head + [o for o in out if o[0] not in same][:8]
+    return head + [o for o in out if o[0] not in same and o[0] != tr][:8]

@@ -17,13 +17,15 @@ Tokens (whitespace separated) of one voice:
         after the pitch forces a shown accidental; "@2" puts a head on staff 2.
   r/4  r/8.   rest;  R  whole-bar rest;  s/4  invisible space (a late voice)
   3( ... )    tuplet 3:2 (number shown, beamed or bracketed);  3n( unmarked;
-              5:4( ratio;  3b( forced bracket
+              5:4( ratio;  3b( forced bracket;  3m( 3nm( beamed with the
+              rest of its beat (an 8th and three triplet 16ths under one beam)
   g:C5/8  gs:C5/8   grace (gs: slashed), before its principal
   8va( ... 8va)   8vb( ... 8vb)   ottava (pitches are SOUNDING)
   clef:F4  clef:G2  clef change for the voice's staff (before the next event)
   C5/4+staccato+fermata   marks printed on the event: staccato accent tenuto
         marcato artic (other articulation) fermata trill orn (other ornament)
-        arp (arpeggio) trem (single tremolo, 3 strokes) breath caesura
+        arp (arpeggio) trem (single tremolo, 3 strokes) breath caesura;
+        +up +down force the stem's direction (both voices' stems one way)
   sl( ... sl)        a slur from the next note to the last one before "sl)"
                      (may run into a later bar of the same staff and layer)
   cresc( ... cresc)  dim( ... dim)   a hairpin under the staff (may span bars)
@@ -123,6 +125,7 @@ class TEv:
 def parse_voice(text):
     evs = []
     tup = None
+    tup_merge = False
     gid = 0
     graces = []
     ott = 0
@@ -145,12 +148,13 @@ def parse_voice(text):
             pend["ped"] = "start" if tok == "ped" else "stop"
             continue
         tok, *marks = tok.split("+")
-        m = re.match(r"^(\d+)(?::(\d+))?([nb]?)\($", tok)
+        m = re.match(r"^(\d+)(?::(\d+))?([nb]?)(m?)\($", tok)
         if m:
             a = int(m.group(1))
             b = int(m.group(2)) if m.group(2) else {2: 3, 3: 2, 4: 3, 5: 4, 6: 4, 7: 4, 9: 8}.get(a, 2)
             gid += 1
             tup = (a, b, m.group(3) != "n", m.group(3) == "b", gid)
+            tup_merge = m.group(4) == "m"
             continue
         if tok == ")":
             tup = None
@@ -184,6 +188,7 @@ def parse_voice(text):
                 ps, typ, dots, tie = _parse_note(tok)
                 e = TEv("n", ps, typ, dots, tie)
         e.tuplet = tup
+        e.tup_merge = bool(tup) and tup_merge
         e.marks = marks
         e.slur_start, pend["slur"] = pend["slur"], 0
         e.wedge_start, pend["wedge"] = pend["wedge"], None
@@ -696,6 +701,8 @@ class Engraver:
         else:
             mean = np.mean([h["step"] + (4 + GAP) * 2 * (h["staff"] - e.staff) * -1 for h in heads])
             stem = "down" if mean >= 4 else "up"
+        if stem is not None and ("up" in e.marks or "down" in e.marks):
+            stem = "up" if "up" in e.marks else "down"
         e.stem_force = None
         e.layers = layers
         e.stem = stem
@@ -792,7 +799,7 @@ class Engraver:
         cur = None
         for e in evs:
             beamable = e.kind == "n" and TYPE_BEAMS[e.typ] > 0
-            key = ("t", e.tuplet[4]) if e.tuplet else ("b", e.onset // beat)
+            key = ("t", e.tuplet[4]) if e.tuplet and not getattr(e, "tup_merge", False) else ("b", e.onset // beat)
             if beamable and cur is not None and cur[0] == key:
                 cur[1].append(e)
             else:

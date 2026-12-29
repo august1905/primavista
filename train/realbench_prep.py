@@ -19,6 +19,15 @@ Sets:
   camera_grandstaff   Camera-GrandStaff test, same rows and truth as grandstaff
   polish              Polish historical scans (HF btrkeks/polish-scores): page png +
                       kern + MusicXML truth
+  lieder              Legato's OpenScore Lieder pages (HF guang-yang/OpenScore-Lieder,
+                      piano staves only): camera + rendered page images, MusicXML truth
+  string_quartets     Legato's OpenScore String Quartets pages (HF
+                      guang-yang/OpenScore-StringQuartets): camera + rendered, MusicXML truth
+  imslp_piano         Legato's IMSLP Piano Scores pages (HF guang-yang/IMSLP-Piano-Scores):
+                      images only; the truth is held back by its public leaderboard
+
+The Legato sets are read from <root>/data/<set>/data/*.parquet, where the
+Hugging Face snapshot was downloaded.
 """
 import argparse
 import collections
@@ -197,6 +206,42 @@ def prep_polish(root, force, parquet):
     return idx
 
 
+def _image_ext(b):
+    return ".jpg" if b[:3] == b"\xff\xd8\xff" else ".png"
+
+
+def prep_legato(root, force, name):
+    """Legato's page-level evaluation sets: one item per dataset row, in row
+    order (the order its prediction JSON files and leaderboard use)."""
+    base = os.path.join(root, "data", name)
+    idx = os.path.join(base, "index.jsonl")
+    if os.path.exists(idx) and not force:
+        return idx
+    parquets = sorted(os.path.join(base, "data", f) for f in os.listdir(os.path.join(base, "data"))
+                      if f.endswith(".parquet"))
+    lines, i = [], 0
+    for pq_path in parquets:
+        for r in _parquet_rows(pq_path):
+            iid = f"{i:03d}"
+            item = {"id": iid, "split": "test", "row": i}
+            for col, key in (("image", "image"), ("image_imslp", "image"), ("image_mscore", "image_rendered")):
+                if r.get(col):
+                    b = r[col]["bytes"]
+                    ip = os.path.join(base, "images" if key == "image" else "images_rendered", iid + _image_ext(b))
+                    _write(ip, b, "wb")
+                    item[key] = ip
+            if r.get("musicxml"):
+                xp = os.path.join(base, "truth", iid + ".musicxml")
+                _write(xp, r["musicxml"])
+                item["musicxml"] = xp
+            if r.get("index") is not None:
+                item["index"] = r["index"]
+            lines.append(item)
+            i += 1
+    _write(idx, "".join(json.dumps(x) + "\n" for x in lines))
+    return idx
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", required=True, help="the real_bench folder (downloads/, data/)")
@@ -214,6 +259,8 @@ def main():
                                 os.path.join(dl, "camera_grandstaff", "test-00000-of-00001.parquet"))
         elif s == "polish":
             p = prep_polish(a.root, a.force, os.path.join(dl, "polish", "train-00000-of-00001.parquet"))
+        elif s in ("lieder", "string_quartets", "imslp_piano"):
+            p = prep_legato(a.root, a.force, s)
         else:
             raise SystemExit(f"unknown set {s}")
         print(p)

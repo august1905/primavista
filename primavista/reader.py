@@ -31,6 +31,7 @@ from fractions import Fraction as F
 import numpy as np
 
 from . import assemble as _assemble
+from . import backends as _backends
 from . import detections as _dets
 from . import musicxml as _mx
 from . import staff as _staff
@@ -49,24 +50,25 @@ class ReaderUnavailable(RuntimeError):
 
 
 def model_path():
-    """The checkpoint to use: $PRIMAVISTA_MODEL, else the shipped one (or None)."""
-    p = os.environ.get("PRIMAVISTA_MODEL") or DEFAULT_MODEL
-    return p if os.path.isfile(p) else None
+    """The model to use: $PRIMAVISTA_MODEL, else the shipped one (or None)."""
+    return _backends.default_model()
 
 
-def load_model(path=None, log=print):
-    """Load (once) and return the ReaderNet."""
+def load_model(path=None, log=print, backend=None):
+    """Load (once) and return the ReaderNet, on ONNX Runtime or PyTorch
+    (backends.load; backend None: $PRIMAVISTA_BACKEND, else auto)."""
     global _model, _model_path
     path = path or model_path()
     if path is None:
         raise ReaderUnavailable("no model file (primavista/models/reader.safetensors)")
+    key = (path, _backends.choice(backend))
     with _lock:
-        if _model is None or _model_path != path:
-            from . import net
+        if _model is None or _model_path != key:
             t = time.perf_counter()
-            _model = net.load(path)
-            _model_path = path
-            log(f"reader: model {os.path.basename(path)} loaded in {time.perf_counter() - t:.1f}s")
+            _model = _backends.load(path, backend)
+            _model_path = key
+            log(f"reader: model {os.path.basename(_model.path)} ({_model.backend}) loaded in "
+                f"{time.perf_counter() - t:.1f}s")
     return _model
 
 
@@ -106,18 +108,18 @@ def _from_page(gray, system, expect, log=None):
     return system
 
 
-def read_array(gray, model, state=None, log=None, expect=None):
-    """One chunk image (uint8 gray) -> (SystemResult, new state, timing).
-    expect: what the page step saw in this chunk ({"n_staves", "rows"}, see
-    _from_page)."""
-    from . import net
+def detect(gray, model, log=None, expect=None):
+    """One chunk image (uint8 gray) -> (Detections, staff.System, timing):
+    the staves, the network's glyphs and masks (staves the measurement
+    missed rescued from them). expect: what the page step saw in this chunk
+    ({"n_staves", "rows"}, see _from_page)."""
     tm = {}
     t = time.perf_counter()
     system = _staff.find_staves(gray)
     tm["staff"] = time.perf_counter() - t
     t = time.perf_counter()
     il = system.interline if system.staves else _staff.CANON_S
-    out = net.infer(model, gray, interline=il)
+    out = _backends.infer(model, gray, interline=il)
     tm["net"] = time.perf_counter() - t
     # staff lines too faint or broken to measure: the network's clefs and
     # its staff-line mask find them (staff.rescue)
@@ -126,17 +128,28 @@ def read_array(gray, model, state=None, log=None, expect=None):
         if log:
             log(f"staves rescued: {len(system.staves)} -> {len(found.staves)}")
         if found.staves and abs(found.interline - il) > 0.05 * il:
-            out = net.infer(model, gray, interline=found.interline)
+            out = _backends.infer(model, gray, interline=found.interline)
         system = found
     if expect:
         system = _from_page(gray, system, expect, log)
     if not system.staves:
         raise ValueError("no staff found")
-    t = time.perf_counter()
     dets = _dets.from_net(out, gray)
     dets.interline = system.interline
+    return dets, system, tm
+
+
+def read_array(gray, model, state=None, log=None, expect=None, assembler=None):
+    """One chunk image (uint8 gray) -> (SystemResult, new state, timing).
+    expect: what the page step saw in this chunk ({"n_staves", "rows"}, see
+    _from_page). assembler: a list to append the Assembler to (its links and
+    the bars' solver input, for diagnostics)."""
+    dets, system, tm = detect(gray, model, log, expect)
+    t = time.perf_counter()
     res, st, a = _assemble.assemble(dets, state=state, system=system)
     tm["assemble"] = time.perf_counter() - t
+    if assembler is not None:
+        assembler.append(a)
     return res, st, tm
 
 

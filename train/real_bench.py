@@ -35,6 +35,17 @@ Sets and protocols (each set read the way its benchmark is defined):
                  reads any page). OMR-NED (Legato's pinned musicdiff fork) against
                  the **kern truth (Transcoda's protocol) and against the MusicXML
                  truth; note F1.
+  lieder_camera, lieder_rendered, quartets_camera, quartets_rendered, imslp_piano
+                 Legato's page-level sets (Hugging Face guang-yang/..., gated,
+                 evaluation only; `--sets legato` runs the camera ones): OpenScore
+                 Lieder (64 pages, piano staves only) and String Quartets (252 pages,
+                 four one-staff parts), camera scans and MuseScore renders; IMSLP
+                 Piano Scores (32 pages, truth held back by its leaderboard: a
+                 submission file is written instead of a score). Whole pages through
+                 the page pipeline with the ensemble's staves per system as the hint
+                 (--staves on the CLI). OMR-NED as Legato's scripts/compute_OMR-NED.py
+                 (musicdiff --ml_training_evaluation on each prediction/truth pair),
+                 note F1.
 
 Every system image goes through the page pipeline first (pages.prepare_page on
 the image with white margins added), which rescales it to ~20 px staff
@@ -47,6 +58,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -68,7 +80,20 @@ SETS = {
                           "scorers": ("lmx", "notes")},
     "polish": {"index": "polish", "split": "test", "kind": "page", "limit": 0,
                "scorers": ("omrned", "notes")},
+    # Legato's page-level sets (OMR-NED against the MusicXML truth, its musicdiff protocol)
+    "lieder_camera": {"index": "lieder", "split": "test", "kind": "page", "limit": 0, "staves": 2,
+                      "scorers": ("omrned", "notes")},
+    "lieder_rendered": {"index": "lieder", "split": "test", "kind": "page", "limit": 0, "staves": 2,
+                        "image_key": "image_rendered", "scorers": ("omrned", "notes")},
+    "quartets_camera": {"index": "string_quartets", "split": "test", "kind": "page", "limit": 0, "staves": 4,
+                        "scorers": ("omrned", "notes")},
+    "quartets_rendered": {"index": "string_quartets", "split": "test", "kind": "page", "limit": 0, "staves": 4,
+                          "image_key": "image_rendered", "scorers": ("omrned", "notes")},
+    # truth held back: scored only by its public leaderboard; we write the submission file
+    "imslp_piano": {"index": "imslp_piano", "split": "test", "kind": "page", "limit": 0, "staves": 2,
+                    "scorers": ("submission",)},
 }
+LEGATO_SETS = "lieder_camera,quartets_camera,imslp_piano"
 DEFAULT_SETS = "olimpic_test,grandstaff,camera_grandstaff,polish"
 
 # published numbers on the same sets, lower is better (sources in data/MANIFEST.md)
@@ -84,6 +109,22 @@ PUBLISHED = {
                    ("Zeus on GrandStaff-LMX (OLiMPiC paper, Table 3)", "TEDn lmx", 1.56)],
     "camera_grandstaff": [("Zeus on Camera-GrandStaff-LMX (OLiMPiC paper, Table 3)", "SER", 1.99),
                           ("Zeus on Camera-GrandStaff-LMX (OLiMPiC paper, Table 3)", "TEDn lmx", 1.73)],
+    # Legato 2 README (github guang-yng/legato @052c3b9), same musicdiff fork and versions
+    "lieder_camera": [("Legato 2", "OMR-NED", 38.3), ("LEGATO", "OMR-NED", 49.0),
+                      ("Audiveris 5.11 at 300 dpi", "OMR-NED", 52.0), ("Gemini 3.1 Pro", "OMR-NED", 87.2)],
+    "lieder_rendered": [("Legato 2", "OMR-NED", 27.7), ("LEGATO", "OMR-NED", 34.4),
+                        ("Audiveris 5.11 at 300 dpi", "OMR-NED", 29.5), ("Gemini 3.1 Pro", "OMR-NED", 86.7)],
+    "quartets_camera": [("Legato 2", "OMR-NED", 31.6), ("LEGATO", "OMR-NED", 58.3),
+                        ("Audiveris 5.11 at 300 dpi", "OMR-NED", 70.6), ("Gemini 3.1 Pro", "OMR-NED", 94.8)],
+    "quartets_rendered": [("Legato 2", "OMR-NED", 17.1), ("LEGATO", "OMR-NED", 32.6),
+                          ("Audiveris 5.11 at 300 dpi", "OMR-NED", 37.8), ("Gemini 3.1 Pro", "OMR-NED", 93.5)],
+    "imslp_piano": [("Legato 2", "OMR-NED", 36.6), ("LEGATO", "OMR-NED", 43.8),
+                    ("Audiveris 5.11 at 300 dpi", "OMR-NED", 66.1), ("Gemini 3.1 Pro", "OMR-NED", 89.1),
+                    # its public leaderboard (results.csv @9c745e7): unpublished, unverified submissions
+                    ("leaderboard best: copista-2-preview2", "OMR-NED", 6.01),
+                    ("leaderboard: Tanin 1.6", "OMR-NED", 11.17),
+                    ("leaderboard: cs2omr with test-time scaling", "OMR-NED", 12.40),
+                    ("leaderboard: homr (third-party submission)", "OMR-NED", 90.50)],
     "polish": [("Transcoda-Base + FCMAE (arXiv 2605.10835)", "OMR-NED", 60.7),
                ("Transcoda 59M, beam 3", "OMR-NED", 63.97),
                ("SMT++", "OMR-NED", 80.16),
@@ -97,6 +138,19 @@ NOTES = {
     "grandstaff": "Published rows: models trained on GrandStaff's own training split (in-domain renders). "
                   "Primavista was not trained on it; some open baselines may have been.",
     "camera_grandstaff": "Published rows: models trained on GrandStaff with the same camera-style distortions.",
+    "lieder_camera": "Pages of songs with the voice staff masked: piano only, two staves. Published rows: "
+                     "Legato 2's README, scored the same way (pinned musicdiff fork, whole pages). Dataset "
+                     "v1.2, as in that README. Cross-check: musicdiff's own folder mode "
+                     "(--ml_training_evaluation, what Legato's compute_OMR-NED.py runs) gives the same "
+                     "pooled score as this harness for the same predictions (0.28570 vs 28.569).",
+    "lieder_rendered": "The same pages rendered by MuseScore.",
+    "quartets_camera": "Four one-staff parts per system (violins, viola in alto clef, cello). Primavista "
+                       "writes one part with four staves; part names, instruments and staff groups count "
+                       "as errors.",
+    "quartets_rendered": "The same pages rendered by MuseScore.",
+    "imslp_piano": "No truth is public: the set is scored only by submitting to its leaderboard "
+                   "(Hugging Face guang-yang/IMSLP-Piano-Scores-leaderboard-results). Each run writes the "
+                   "submission file; reading times below.",
     "polish": "Published rows: end-to-end page models, as their papers report them. Any MusicXML reader pays "
               "~10 points for the MusicXML-to-kern conversion (scorer checks below); compare those rows with care.",
 }
@@ -126,6 +180,8 @@ def load_items(root, set_name, limit, seed):
     with open(idx, encoding="utf-8") as f:
         items = [json.loads(x) for x in f if x.strip()]
     items = [x for x in items if x.get("split", "test") == spec["split"]]
+    if spec.get("image_key"):
+        items = [dict(x, image=x[spec["image_key"]]) for x in items if x.get(spec["image_key"])]
     lim = spec["limit"] if limit is None else limit
     if lim and lim < len(items):
         rng = random.Random(seed)
@@ -180,7 +236,7 @@ def read_system_image(gray, model, log=None):
 
 def run_primavista_item(job):
     """Worker: read one item with Primavista, write its MusicXML."""
-    item, kind, out_xml, model_path, threads = job
+    item, kind, out_xml, model_path, threads, staves = job
     t0, c0 = time.perf_counter(), time.process_time()
     rec = {"id": item["id"], "ok": False}
     try:
@@ -199,7 +255,8 @@ def run_primavista_item(job):
             os.environ["PRIMAVISTA_MODEL"] = model_path              # read_files loads through reader:
             reader._model, reader._model_path = model, model_path   # hand it the loaded model
             logs = []
-            n, total = cli.read_files([item["image"]], out_xml, staves=2, log=logs.append)
+            n, total = cli.read_files([item["image"]], out_xml, staves=staves, log=logs.append,
+                                      pdf_mode="raster")        # benchmark pages are images: the image reader
             rec.update({"systems_read": n, "systems_found": total})
         rec["ok"] = True
     except Exception as e:  # noqa: BLE001 - a failed item is recorded and scores as empty
@@ -359,13 +416,13 @@ def run_external(engine, items, kind, pred_dir, tools, log, timeout=600, upscale
 # ============================================================ scorers
 def note_counts(job):
     """Worker: note F1 counts of one prediction against a MusicXML truth."""
-    pred, gold = job
+    pred, gold, n_staves = job
     import musicxml_events
     import scoring
-    truth = musicxml_events.read_chunk([gold], 2)
+    truth = musicxml_events.read_chunk([gold], n_staves)
     if truth is None:
         return None
-    p = musicxml_events.read_chunk([pred], 2) if pred and os.path.isfile(pred) else None
+    p = musicxml_events.read_chunk([pred], n_staves) if pred and os.path.isfile(pred) else None
     return scoring.compare(p, truth)
 
 
@@ -456,6 +513,8 @@ def score_omrned(set_name, items, pred_dir, out_dir, tools, log):
     for truth in ("kern", "musicxml"):
         jobs = [{"id": it["id"], "pred": os.path.join(pred_dir, it["id"] + ".musicxml"), "gold": it[truth]}
                 for it in items if it.get(truth)]
+        if not jobs:            # the set has no truth in this format
+            continue
         with tempfile.TemporaryDirectory() as tmp:
             jf, of = os.path.join(tmp, "jobs.json"), os.path.join(tmp, "out.json")
             with open(jf, "w", encoding="utf-8") as f:
@@ -484,9 +543,30 @@ def score_omrned(set_name, items, pred_dir, out_dir, tools, log):
     return out
 
 
+def write_submission(set_name, items, pred_dir, out_dir, run, log):
+    """A leaderboard submission: one MusicXML string per dataset row, in row
+    order, "" for a page with no reading (as Legato's own prediction files)."""
+    out = []
+    for it in sorted(items, key=lambda x: x.get("row", 0)):
+        p = os.path.join(pred_dir, it["id"] + ".musicxml")
+        txt = ""
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                txt = f.read()
+        out.append(txt)
+    name = re.sub(r"[^A-Za-z0-9-]", "-", f"{set_name}-{run}") + "_xml.json"   # Legato reads the type
+    path = os.path.join(out_dir, name)                                          # from the last _ token
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(out, f)
+    log(f"{set_name}: submission file {path} ({sum(1 for x in out if x)} of {len(out)} pages read)")
+    return {"file": name, "pages": len(out), "pages_read": sum(1 for x in out if x)}
+
+
 def score_notes(set_name, items, pred_dir, out_dir, workers, log):
     import scoring
-    jobs = [(os.path.join(pred_dir, it["id"] + ".musicxml"), it["musicxml"]) for it in items if it.get("musicxml")]
+    n_staves = SETS[set_name].get("staves", 2)
+    jobs = [(os.path.join(pred_dir, it["id"] + ".musicxml"), it["musicxml"], n_staves)
+            for it in items if it.get("musicxml")]
     with ProcessPoolExecutor(max(1, workers)) as ex:
         counts = list(ex.map(note_counts, jobs, chunksize=4))
     per = [{"id": it["id"], **(c or {})} for it, c in zip([i for i in items if i.get("musicxml")], counts)]
@@ -534,13 +614,16 @@ def read_set(engine, set_name, items, pred_dir, a, tools, log):
                     r = json.loads(x)
                     done[r["id"]] = r
     todo = [it for it in items if it["id"] not in done]
+    if a.max_new:                    # a slice of a long set (each gated job short); later calls resume
+        todo = todo[:a.max_new]
     log(f"{set_name}: {len(items)} items, {len(todo)} to read with {engine}")
     kind = SETS[set_name]["kind"]
     with open(rec_path, "a", encoding="utf-8") as rf:
         if engine in ("primavista", "seq"):
             fn = run_primavista_item if engine == "primavista" else run_seq_item
-            jobs = [(it, kind, os.path.join(pred_dir, it["id"] + ".musicxml"), a.model, a.threads)
-                    + ((a.beam, a.bar_penalty) if engine == "seq" else ()) for it in todo]
+            base = lambda it: (it, kind, os.path.join(pred_dir, it["id"] + ".musicxml"), a.model, a.threads)
+            jobs = [base(it) + ((a.beam, a.bar_penalty) if engine == "seq"
+                                else (SETS[set_name].get("staves", 2),)) for it in todo]
             with ProcessPoolExecutor(max(1, a.workers)) as ex:
                 for k, rec in enumerate(ex.map(fn, jobs, chunksize=1)):
                     done[rec["id"]] = rec
@@ -596,6 +679,9 @@ def main():
                     "default: all, 500 for the GrandStaff sets)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--timeout", type=int, default=600, metavar="S", help="baselines only: seconds per item")
+    ap.add_argument("--max-new", type=int, default=0, metavar="N",
+                    help="read at most N not yet read items per set this call (run again to continue; "
+                         "use with --no-score until the last slice)")
     ap.add_argument("--only-read", action="store_true",
                     help="score only the items this run has already read (a run stopped early); reads nothing")
     ap.add_argument("--upscale-below", type=int, default=0, metavar="PX",
@@ -659,7 +745,7 @@ def main():
                         "upscale_below": a.upscale_below or None,
                         "workers": a.workers if a.engine in ("primavista", "seq") else 1})
     summary.setdefault("sets", {})
-    for set_name in a.sets.split(","):
+    for set_name in a.sets.replace("legato", LEGATO_SETS).split(","):
         if set_name not in SETS:
             ap.error(f"unknown set {set_name}")
         items = load_items(root, set_name, a.limit, a.seed)
@@ -708,6 +794,8 @@ def main():
                     s["omrned"] = score_omrned(set_name, items, pred_dir, set_dir, tools, log)
                 elif sc == "notes":
                     s["notes"] = score_notes(set_name, items, pred_dir, set_dir, a.workers, log)
+                elif sc == "submission":
+                    s["submission"] = write_submission(set_name, items, pred_dir, set_dir, run, log)
         s["published"] = PUBLISHED.get(set_name, [])
         summary["sets"][set_name] = s
         summary["updated"] = f"{datetime.datetime.now():%Y-%m-%d %H:%M}"
@@ -836,9 +924,12 @@ def write_scorecard(results):
                              f"{_fmt(om.get('OMR-NED_vs_musicxml'), om.get('OMR-NED_vs_musicxml_ci95'))} | "
                              f"{_fmt(nt.get('note_F1_pitch_onset_dur'))} | {_fmt(rd.get('seconds_median'))} |")
         for name, metric, v in PUBLISHED.get(set_name, []):
-            lines.append(f"| *{name}* (published) | | | {metric} {v:.2f} | | | | |"
-                         if SETS[set_name]["scorers"][0] == "lmx" else
-                         f"| *{name}* (published) | | | {metric} {v:.2f} | | | |")
+            if SETS[set_name]["scorers"][0] == "lmx":
+                lines.append(f"| *{name}* (published) | | | {metric} {v:.2f} | | | | |")
+            elif set_name == "polish":           # the only page set with a **kern truth
+                lines.append(f"| *{name}* (published) | | | {metric} {v:.2f} | | | |")
+            else:
+                lines.append(f"| *{name}* (published) | | | | {metric} {v:.2f} | | |")
         h2h = _head_to_head(results, runs, set_name)
         if h2h:
             lines += ["", "Same items, baseline vs Primavista:", "",

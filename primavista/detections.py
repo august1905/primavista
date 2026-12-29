@@ -10,8 +10,10 @@ image resolution, one per mask name.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import math
+import os
 import random
 
 import numpy as np
@@ -133,13 +135,68 @@ def from_net(out, image):
     """net.infer(...) output -> Detections. Masks arrive as uint8 0-255 (or
     float 0-1)."""
     glyphs = []
-    for cid, name, cx, cy, w, h, score in out["objects"]:
-        glyphs.append(Glyph(name, cx, cy, w, h, score))
+    alts = out.get("alts") or [None] * len(out["objects"])
+    cal = calibration()
+    for (cid, name, cx, cy, w, h, score), al in zip(out["objects"], alts):
+        flags = None
+        if al is not None or cal:
+            # the likeliest other classes at its peak, and the calibrated
+            # probabilities (calibration()) that it, or each other class, is right
+            flags = {"alts": [(a, float(s), cal_alt(cal, name, a, s)) for a, s in (al or [])],
+                     "p": cal_p(cal, name, score)}
+        glyphs.append(Glyph(name, cx, cy, w, h, score, None, flags))
     masks = {}
     for name, m in (out.get("masks") or {}).items():
         a = np.asarray(m)
         masks[name] = a.astype(np.float32) / 255.0 if a.dtype == np.uint8 else a.astype(np.float32)
     return Detections(image, glyphs, masks, "net")
+
+
+# --------------------------------------------------------------------------- calibration
+CALIBRATION_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "calibration.json")
+_cal = None
+
+
+def calibration(path=None):
+    """The detection calibration (train/calibrate_dets.py): per class an
+    isotonic map from the network's score to the probability that the
+    detection is a true object of that class, and per family one from an
+    alternative class's score to the probability that the object is of that
+    class. {} when there is none ($PRIMAVISTA_CALIBRATION=none: off)."""
+    global _cal
+    if path is not None or _cal is None:
+        p = path or os.environ.get("PRIMAVISTA_CALIBRATION") or CALIBRATION_PATH
+        _cal = {}
+        if p != "none" and os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                _cal = json.load(f)
+    return _cal
+
+
+def _iso(m, s):
+    xs, ys = m["x"], m["y"]
+    if not xs:
+        return float(s)
+    if s <= xs[0]:
+        return float(ys[0])
+    if s >= xs[-1]:
+        return float(ys[-1])
+    i = bisect.bisect_right(xs, s)
+    x0, x1, y0, y1 = xs[i - 1], xs[i], ys[i - 1], ys[i]
+    return float(y0 + (y1 - y0) * (s - x0) / (x1 - x0)) if x1 > x0 else float(y1)
+
+
+def cal_p(cal, name, score):
+    """Calibrated probability that a detection of class name is right."""
+    m = (cal.get("classes") or {}).get(name) if cal else None
+    return _iso(m, score) if m else float(score)
+
+
+def cal_alt(cal, name, alt, score):
+    """Calibrated probability that a detection read as name is really alt."""
+    fam = (cal.get("alt_family") or {}).get(name) if cal else None
+    m = (cal.get("alts") or {}).get(fam) if fam else None
+    return _iso(m, score) if m else float(score)
 
 
 # --------------------------------------------------------------------------- truth
