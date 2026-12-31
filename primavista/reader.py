@@ -108,6 +108,38 @@ def _from_page(gray, system, expect, log=None):
     return system
 
 
+# Tuplet numbers the network is unsure of (scores from WEAK_TUPLET up to
+# its threshold) are kept apart, in Detections.weak: the assembler takes one
+# only where the text reader reads the same number there surely
+# (assemble._weak_numbers). The other glyphs are the same as without them.
+WEAK_TUPLET = float(os.environ.get("PRIMAVISTA_WEAK_TUPLET") or 0.12)
+
+
+def _weak_class(name):
+    return name.startswith("tuplet_") and name != "tuplet_bracket"
+
+
+def _look_thresholds(model):
+    """The model's class thresholds with the tuplet numbers' lowered to
+    WEAK_TUPLET (None: the model's own; WEAK_TUPLET 0 turns this off)."""
+    meta = getattr(model, "meta", None) or {}
+    names, thr = meta.get("class_names"), meta.get("thresholds")
+    if not WEAK_TUPLET or not names or not isinstance(thr, (list, tuple)) or len(thr) != len(names):
+        return None
+    return [min(float(t), WEAK_TUPLET) if _weak_class(n) else float(t) for n, t in zip(names, thr)]
+
+
+def _split_weak(dets, model):
+    """Move the tuplet numbers below the model's own threshold to dets.weak."""
+    meta = getattr(model, "meta", None) or {}
+    thr = dict(zip(meta.get("class_names") or [], meta.get("thresholds") or []))
+    keep, weak = [], []
+    for g in dets.glyphs:
+        (weak if _weak_class(g.cls) and g.score < thr.get(g.cls, 0.0) else keep).append(g)
+    dets.glyphs, dets.weak = keep, weak
+    return dets
+
+
 def detect(gray, model, log=None, expect=None):
     """One chunk image (uint8 gray) -> (Detections, staff.System, timing):
     the staves, the network's glyphs and masks (staves the measurement
@@ -119,7 +151,8 @@ def detect(gray, model, log=None, expect=None):
     tm["staff"] = time.perf_counter() - t
     t = time.perf_counter()
     il = system.interline if system.staves else _staff.CANON_S
-    out = _backends.infer(model, gray, interline=il)
+    look = _look_thresholds(model)
+    out = _backends.infer(model, gray, interline=il, thresholds=look)
     tm["net"] = time.perf_counter() - t
     # staff lines too faint or broken to measure: the network's clefs and
     # its staff-line mask find them (staff.rescue)
@@ -128,13 +161,15 @@ def detect(gray, model, log=None, expect=None):
         if log:
             log(f"staves rescued: {len(system.staves)} -> {len(found.staves)}")
         if found.staves and abs(found.interline - il) > 0.05 * il:
-            out = _backends.infer(model, gray, interline=found.interline)
+            out = _backends.infer(model, gray, interline=found.interline, thresholds=look)
         system = found
     if expect:
         system = _from_page(gray, system, expect, log)
     if not system.staves:
         raise ValueError("no staff found")
     dets = _dets.from_net(out, gray)
+    if look is not None:
+        _split_weak(dets, model)
     dets.interline = system.interline
     return dets, system, tm
 

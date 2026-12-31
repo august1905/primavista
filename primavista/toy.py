@@ -226,6 +226,10 @@ class Engraver:
         self.clefs = [tuple(c) for c in spec.get("clefs", [("G", 2, 0), ("F", 4, 0)][:self.n])]
         self.fifths = spec.get("fifths", 0)
         self.time = tuple(spec.get("time", (4, 4)))
+        # ledger lines this many spaces apart (an edition's may run wider
+        # than its staff lines), the notes beyond them on that grid; the
+        # staff's own steps and the notes just outside it are unchanged
+        self.ledger_spacing = float(spec.get("ledger_spacing", 1.0))
         self.glyphs = []
         self.lines = {k: [] for k in MASK_NAMES}     # name -> [(kind, params)]
         self.tops = [TOP0 + k * (4 + GAP) * IL for k in range(self.n)]
@@ -235,6 +239,11 @@ class Engraver:
 
     # geometry
     def y_step(self, s, step):
+        k = self.ledger_spacing
+        if step <= -2:
+            return self.tops[s] + 4 * IL - step * k * IL / 2
+        if step >= 10:
+            return self.tops[s] - (step - 8) * k * IL / 2
         return self.tops[s] + 4 * IL - step * IL / 2
 
     def add(self, cls, cx, cy, w, h, **flags):

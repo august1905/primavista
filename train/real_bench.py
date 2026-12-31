@@ -237,6 +237,9 @@ def read_system_image(gray, model, log=None):
 def run_primavista_item(job):
     """Worker: read one item with Primavista, write its MusicXML."""
     item, kind, out_xml, model_path, threads, staves = job
+    if os.environ.get("PRIMAVISTA_NETCACHE"):        # rule-change runs: the network's output from disk
+        import netcache
+        netcache.install(os.environ["PRIMAVISTA_NETCACHE"])
     t0, c0 = time.perf_counter(), time.process_time()
     rec = {"id": item["id"], "ok": False}
     try:

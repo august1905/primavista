@@ -2,11 +2,12 @@
 
     python train/text_data.py dets [--split bench]        # cache the network's text boxes of a split
     python train/text_data.py regen [--limit N]           # re-render the bench: dynamics' text, lyrics' wordpos
-    python train/text_data.py crops --split train --out NAME [--max-systems N]
+    python train/text_data.py crops --split train_v3/train_clean --out NAME [--max-systems N]
                                                           # clean crops of every text object
 
 Everything is written under DATA/text/ (DATA = $PRIMAVISTA_DATA). The source
-splits are only read.
+splits are only read. Training crops come only from train_v3/train_clean (the
+old train/ folder holds lines of benchmark works, train/contam.py).
 """
 import argparse
 import json
@@ -121,7 +122,8 @@ def cmd_crops(a):
     """Clean regions around every readable object of a split, with their
     truth: DATA/text/crops_<out>.pkl ([{png, box (in the region), label,
     kind, il, font, text_font, stem}])."""
-    src = os.path.join(DATA, a.split)
+    import text_synth
+    src = os.path.join(DATA, text_synth.check_clean(a.split))
     stems = sorted(f[:-5] for f in os.listdir(src) if f.endswith(".json") and f[:-5].isdigit())
     rnd = random.Random(a.seed)
     if a.max_systems and len(stems) > a.max_systems:
@@ -230,7 +232,7 @@ def main():
     p.add_argument("--limit", type=int)
     p.add_argument("--threads", type=int, default=2)
     p = sub.add_parser("crops")
-    p.add_argument("--split", default="train")
+    p.add_argument("--split", default="train_v3/train_clean")
     p.add_argument("--out", required=True)
     p.add_argument("--max-systems", type=int)
     p.add_argument("--p-tuplet", type=float, default=0.3, help="keep this share of the tuplet numbers")

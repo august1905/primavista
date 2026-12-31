@@ -131,7 +131,7 @@ editor. If your scans are clean, try it too.
 
 | | |
 |---|---|
-| Written | notes, chords, rests, voices, accidentals, clefs and clef changes, key and time signatures, ties, tuplets, grace notes, beams, barlines, repeats, voltas with their printed numbers, multi-bar rests, octave lines (8va, 8vb, 15ma, 15mb), slurs, staccato, accent, tenuto, marcato, fermatas, trills and other ornaments, arpeggios, tremolos, breath marks and caesuras, hairpins, pedal marks, segno and coda; dynamics, tempo marks and metronome marks, other words (D.C., D.S., Fine and To Coda also as jumps), chord symbols, lyrics (with their verses and hyphens) and fingerings, read by a small text reader |
+| Written | notes, chords, rests, voices, accidentals, clefs and clef changes, key and time signatures, ties, tuplets, grace notes, beams, barlines, repeats, voltas with their printed numbers, multi-bar rests, octave lines (8va, 8vb, 15ma, 15mb), slurs, staccato, accent, tenuto, marcato, fermatas, trills and other ornaments, arpeggios, tremolos, breath marks and caesuras, hairpins, pedal marks, segno and coda; dynamics, tempo marks and metronome marks, other words (D.C., D.S., Fine and To Coda also as jumps), chord symbols, lyrics (with their verses and hyphens) and fingerings, read by a small text reader (which also reads tuplet numbers for the rhythm) |
 | Checked, not written | bar numbers (a printed number that differs from the count is reported) |
 | Used, not written | braces and brackets (to group staves into lines) |
 

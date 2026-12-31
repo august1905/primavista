@@ -70,6 +70,7 @@ def _texts_around(res, a):
         _item("tempo_text", "Allegro ♩ = 120", (c[0].x_left - 1.0 * il, above(c[0]) - 2.5 * il,
                                                c[0].x_left + 7 * il, above(c[0]) - 1.3 * il)),
         _item("text_other", "dolce", (c[2].x_left, below(c[2]) - 0.6 * il, c[2].x_left + 3 * il, below(c[2]) + 0.6 * il)),
+        _item("lyric", "Oh", _box(c[1].x, s1.bottom_at(c[1].x) + 3.5 * il, 1.4 * il, 1.2 * il)),
         _item("lyric", "Hel-", _box(c[2].x, s1.bottom_at(c[2].x) + 3.5 * il, 2 * il, 1.2 * il)),
         _item("lyric", "lo", _box(c[3].x, s1.bottom_at(c[3].x) + 3.5 * il, 1.4 * il, 1.2 * il)),
         _item("fingering", "3", _box(c[3].x, s1.top_at(c[3].x) - 1.0 * il, 0.6 * il, 0.9 * il)),
@@ -161,8 +162,9 @@ def test_texts_are_placed_and_written(tmp_path):
     nxt = kids[kids.index(h) + 1:]
     first_note_after = next(k for k in nxt if k.tag == "note")
     assert first_note_after.findtext("pitch/step") == "D"
-    # lyrics: "Hel-" "lo" on E5 and F5, one word
+    # lyrics: "Oh" on D5, "Hel-" "lo" on E5 and F5, one word
     lyr = {n.findtext("pitch/step"): n.find("lyric") for n in notes if n.find("lyric") is not None}
+    assert lyr["D"].findtext("syllabic") == "single" and lyr["D"].findtext("text") == "Oh"
     assert lyr["E"].findtext("syllabic") == "begin" and lyr["E"].findtext("text") == "Hel"
     assert lyr["F"].findtext("syllabic") == "end" and lyr["F"].findtext("text") == "lo"
     # fingering on F5
@@ -316,18 +318,19 @@ def test_jump_words_are_sounds(tmp_path):
 
 
 def test_a_hyphen_of_its_own_continues_the_word():
-    """A PDF draws a lyric's hyphen as a text of its own: "Hel" "-" "lo"."""
+    """A PDF draws a lyric's hyphen as a text of its own: "Oh" "Hel" "-" "lo"."""
     def items(res, a):
         c = _chords(res, 0)
         s1 = a.sys.staves[0]
         y = s1.bottom_at(c[2].x) + 3.5 * a.il
         xm = (c[2].x + c[3].x) / 2
-        return [_item("lyric", "Hel", _box(c[2].x, y, 1.6 * a.il, 1.2 * a.il)),
+        return [_item("lyric", "Oh", _box(c[1].x, y, 1.4 * a.il, 1.2 * a.il)),
+                _item("lyric", "Hel", _box(c[2].x, y, 1.6 * a.il, 1.2 * a.il)),
                 _item("lyric", "-", _box(xm, y, 0.5 * a.il, 0.6 * a.il)),
                 _item("lyric", "lo", _box(c[3].x, y, 1.2 * a.il, 1.2 * a.il))]
     res, a = _placed(TWO_BARS, items)
     got = [l for e in _chords(res, 0) for l in (getattr(e, "lyrics", None) or [])]
-    assert [(syl, t) for _, syl, t, _ in got] == [("begin", "Hel"), ("end", "lo")]
+    assert [(syl, t) for _, syl, t, _ in got] == [("single", "Oh"), ("begin", "Hel"), ("end", "lo")]
 
 
 HELD = _spec([{"voices": [(1, "C5/2 D5/2"), (2, "C3/2 G2/2")]}])
@@ -456,18 +459,42 @@ def test_a_hyphen_drawn_apart_continues_the_word():
 def test_lyrics_go_with_the_top_voice(tmp_path):
     """Two voices on the upper staff, a syllable under each pair of chords:
     the words are the top voice's."""
-    spec = _spec([{"voices": [(1, "E5/2 F5/2"), (1, "C4/2 A3/2"), (2, "C3/1")]}])
+    spec = _spec([{"voices": [(1, "E5/2 F5/4 G5/4"), (1, "C4/2 A3/4 B3/4"), (2, "C3/1")]}])
 
     def items(res, a):
         s1 = a.sys.staves[0]
         xs = sorted({round(c.x, 1) for c in _chords(res, 0)})
         return [_item("lyric", t, _box(x, s1.bottom_at(x) + 3.5 * a.il, 1.6 * a.il, 1.2 * a.il))
-                for x, t in zip(xs, ("Ky-", "rie"))]
+                for x, t in zip(xs, ("Ky-", "ri-", "e"))]
     res, a = _placed(spec, items)
     _, root = _xml(res, tmp_path)
     got = {n.findtext("pitch/step") + n.findtext("pitch/octave"): n.findtext("lyric/text")
            for n in root.iter("note") if n.find("lyric") is not None}
-    assert got == {"E5": "Ky", "F5": "rie"}
+    assert got == {"E5": "Ky", "F5": "ri", "G5": "e"}
+
+
+def test_only_a_line_of_syllables_below_a_staff_is_a_verse(tmp_path):
+    """A lyric is written when it is part of a verse: at least three
+    syllables at one height below a staff, each read surely. One or two words
+    boxed as lyrics, a "syllable" above the first staff and an unsure reading
+    are dropped."""
+    def lyrics_of(make):
+        res, a = _placed(TWO_BARS, make)
+        return [(t, syl) for e in _chords(res, 0) for _, syl, t, _ in (getattr(e, "lyrics", None) or [])]
+
+    def line(words, dy=3.5, conf=1.0, above=False):
+        def make(res, a):
+            c, s1 = _chords(res, 0), a.sys.staves[0]
+            out = []
+            for e, t in zip(c, words):
+                y = s1.top_at(e.x) - 2.5 * a.il if above else s1.bottom_at(e.x) + dy * a.il
+                out.append(TextItem("lyric", t, _box(e.x, y, 1.4 * a.il, 1.2 * a.il), conf, t))
+            return out
+        return make
+    assert lyrics_of(line(["Ah", "the", "sun"])) == [("Ah", "single"), ("the", "single"), ("sun", "single")]
+    assert lyrics_of(line(["Ah", "the"])) == []                       # two words: not a verse
+    assert lyrics_of(line(["Ah", "the", "sun"], above=True)) == []    # above the first staff
+    assert lyrics_of(line(["Ah", "the", "sun"], conf=0.3)) == []      # read too unsure
 
 
 def _lp(frames):
@@ -515,3 +542,108 @@ def test_words_of_music_spelled_right_one_by_one():
         assert text.decode("text_other", lp)[0] == first + " lebhaft"
     lp = _lp(frames("Glorious lebhaft"))
     assert text.decode("text_other", lp)[0] == "Glorious lebhaft"
+
+
+def test_the_text_reader_trains_only_on_checked_folders():
+    """The old train/ folder holds lines of benchmark works: the crops and the
+    synthetic backgrounds come from its checked copy, and train/ is refused."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "train"))
+    import inspect
+
+    import text_synth
+    assert inspect.signature(text_synth.Synth.__init__).parameters["split"].default == text_synth.CLEAN_TRAIN
+    assert text_synth.check_clean(text_synth.CLEAN_TRAIN) == text_synth.CLEAN_TRAIN
+    for bad in ("train", "train/", "train\\"):
+        with pytest.raises(ValueError):
+            text_synth.check_clean(bad)
+
+
+def test_a_pedal_sign_boxed_as_words_is_not_written():
+    """"Ped." and its star are the pedal's marks, not words."""
+    for t in ("Ped.", "Ped", "pcd.", "(Ped.)", "*"):
+        assert text.pedal_sign(t), t
+    for t in ("pedale", "sempre con pedale", "dolce", "Pedal"):
+        assert not text.pedal_sign(t), t
+
+    def items(res, a):
+        c = _chords(res, 0)
+        y = a.sys.staves[1].bottom_at(c[0].x) + 2.0 * a.il
+        return [_item("text_other", "Ped.", _box(c[0].x, y, 2.0 * a.il, 1.2 * a.il)),
+                _item("text_other", "dolce", _box(c[2].x, y, 2.5 * a.il, 1.2 * a.il))]
+    res, a = _placed(TWO_BARS, items)
+    words = [d.text for m in res.measures for d in getattr(m, "directions", []) if d.kind == "words"]
+    assert "dolce" in words and "Ped." not in words
+
+
+def test_the_reader_keeps_unsure_tuplet_numbers_apart():
+    """The network's tuplet numbers are decoded down to WEAK_TUPLET; those
+    under the model's own threshold go to Detections.weak, every other
+    glyph is as before."""
+    from types import SimpleNamespace
+    from primavista import detections as _d, reader
+    model = SimpleNamespace(meta={"class_names": ["notehead_black", "tuplet_3", "tuplet_bracket"],
+                                  "thresholds": [0.4, 0.47, 0.35]})
+    assert reader._look_thresholds(model) == [0.4, reader.WEAK_TUPLET, 0.35]
+    gs = [_d.Glyph("notehead_black", 10, 10, 5, 5, 0.5), _d.Glyph("tuplet_3", 20, 5, 5, 5, 0.2),
+          _d.Glyph("tuplet_3", 40, 5, 5, 5, 0.6)]
+    dets = reader._split_weak(_d.Detections(None, list(gs), {}), model)
+    assert dets.glyphs == [gs[0], gs[2]] and dets.weak == [gs[1]]
+
+
+def test_the_mined_glossary_keeps_words_of_music_only():
+    """train/text_glossary.py: frequent direction texts of the checked pool
+    become terms; numerals, chord and key names, people's names and rare
+    texts do not."""
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "train"))
+    import text_glossary
+    counts = [("cresc.", 900), ("Un peu retenu", 12), ("Joseph Smith", 200), ("VII", 80), ("Em", 30),
+              ("G Major", 15), ("Allegro Moderato", 14), ("rit.", 9), ("3 times", 40), ("tr", 150)]
+    assert text_glossary.terms(counts, 10) == ["cresc.", "Un peu retenu", "Allegro Moderato"]
+    assert "Un peu retenu" in text.TERMS and "rit." in text.TERMS
+
+
+def test_page_furniture_far_from_the_music_is_not_written():
+    """A title, composer, opus, page number or plate number falls into a
+    system's crop margins: far above the first staff (or under the last)
+    only a word of music is the score's text; close to the music any words
+    are."""
+    for t in ("cresc.", "poco a poco cresc.", "Allegro \u2669 = 120", "sostenuto", "D.C. al Fine", "mf"):
+        assert text.music_word(t), t
+    for t in ("S. LINDQVIST", "Op. 24", "12", "N. & K. 1234", "llNDOvlsI"):
+        assert not text.music_word(t), t
+
+    def items(res, a):
+        il = a.il
+        c = _chords(res, 0)
+        s1, s2 = a.sys.staves[0], a.sys.staves[1]
+
+        def above(e, gap, w, t):
+            y1 = s1.top_at(e.x) - gap * il
+            return _item("text_other", t, (e.x_left, y1 - 1.2 * il, e.x_left + w * il, y1))
+        y0 = s2.bottom_at(c[1].x) + 5.0 * il
+        return [above(c[2], 4.0, 6, "S. LINDQVIST"), above(c[3], 3.2, 3, "Op. 24"),
+                above(c[0], 4.0, 4, "sostenuto"), above(c[1], 1.0, 4, "con anima"),
+                _item("text_other", "N. & K. 1234", (c[1].x_left, y0, c[1].x_left + 5 * il, y0 + 1.0 * il))]
+    res, a = _placed(TWO_BARS, items)
+    words = [d.text for m in res.measures for d in getattr(m, "directions", []) if d.kind == "words"]
+    assert "sostenuto" in words and "con anima" in words
+    assert not {"S. LINDQVIST", "Op. 24", "N. & K. 1234"} & set(words)
+
+
+def test_one_printed_text_read_twice_is_written_once():
+    """Two boxes on one printed text (the network boxed it twice, or as two
+    kinds): the surer reading is written, once."""
+    def items(res, a):
+        il = a.il
+        c = _chords(res, 0)
+        y = a.sys.staves[0].bottom_at(c[1].x) + 2.0 * il
+        b = _box(c[1].x, y, 3.0 * il, 1.2 * il)
+        one, two = _item("text_other", "dolce", b), _item("text_other", "dolec", (b[0] + 0.3 * il, b[1], b[2] + 0.2 * il, b[3]))
+        one.conf, two.conf = 0.9, 0.6
+        far = _item("text_other", "espress.", _box(c[3].x, y, 3.0 * il, 1.2 * il))
+        return [two, one, far]
+    res, a = _placed(TWO_BARS, items)
+    words = [d.text for m in res.measures for d in getattr(m, "directions", []) if d.kind == "words"]
+    assert sorted(words) == ["dolce", "espress."]

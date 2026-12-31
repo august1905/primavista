@@ -28,11 +28,14 @@ network; training needs an NVIDIA GPU (a laptop 4070 was used).
     python contam.py scan|report|quarantine    # keep real-benchmark pieces out of PDMX-derived data
 
 The text reader (dynamics, words, chord symbols, lyrics, numbers) is a
-separate small network, trained on the CPU:
+separate small network, trained on the CPU. Its crops and backgrounds come only
+from folders checked against the benchmarks (`train_v3/train_clean`; `train/`
+is refused), and its spelling glossary from the checked PDMX pool:
 
-    python text_data.py crops --split train --out train --max-systems 20000
+    python text_data.py crops --split train_v3/train_clean --out train_clean --max-systems 20000
     python text_data.py crops --split val --out val
     python train_text.py --run t1 --steps 20000          # a few hours, 2 threads
+    python text_glossary.py mine --out counts.json && python text_glossary.py terms --counts counts.json
     python eval_text.py crops --model ../data/text/runs/t1/best.safetensors
     python eval_notes.py --keep out && python eval_marks.py --xml out && python eval_text.py bench out
 

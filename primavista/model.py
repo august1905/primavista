@@ -170,6 +170,8 @@ class TupletHint:
     events: list = field(default_factory=list)   # events it spans
     bracket: bool = False
     score: float = 1.0
+    read: bool = False           # the text reader read this number in its box
+    alt: int = 0                 # the other reading where the network's class and the text reader disagree (0: none)
 
 
 @dataclass

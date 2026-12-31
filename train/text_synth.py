@@ -22,6 +22,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("PRIMAVISTA_DATA") or os.path.join(os.path.dirname(HERE), "data")
 WF = os.environ.get("PRIMAVISTA_FONTS") or os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "Fonts")
 S = 20.0     # px per staff space
+# training material comes only from folders checked against every real
+# benchmark (train/contam.py): the old train/ folder holds lines of benchmark
+# works, its checked copy train_v3/train_clean does not
+CLEAN_TRAIN = "train_v3/train_clean"
+NOT_CLEAN = {"train"}
+
+
+def check_clean(split):
+    """Refuse a training folder that was not checked against the benchmarks."""
+    if split.strip("/\\").replace("\\", "/") in NOT_CLEAN:
+        raise ValueError(f"{split}/ holds benchmark lines; train from {CLEAN_TRAIN}")
+    return split
 
 # text fonts by style; the last few families of each list are held out
 # (HELD_OUT) to measure how the reader does on fonts it never saw
@@ -81,6 +93,11 @@ mit Ausdruck|zurückhalten|Lent|Vif|Modéré|Très lent|Animé|Cédez|En dehors|
 rubato|a tempo|più lento|meno f|sempre legato|poco meno mosso|l'istesso tempo|Allegro moderato|
 Allegro ma non troppo|Andante con moto|Adagio cantabile|Allegro vivace|Andante sostenuto|Grave|Lento assai"""
 TERMS = [t.strip() for t in TERMS.replace("\n", "").split("|") if t.strip()]
+try:                                   # and the reader's own glossary (primavista.text.TERMS)
+    from primavista import text as _pt
+    TERMS += [t for t in _pt.TERMS if t not in set(TERMS)]
+except ImportError:                    # noqa: S110 - the list above alone
+    pass
 TEMPO_WORDS = ["Allegro", "Andante", "Moderato", "Adagio", "Lento", "Largo", "Presto", "Vivace", "Allegretto",
                "Andantino", "Grave", "Larghetto", "Maestoso", "Allegro moderato", "Andante cantabile",
                "Allegro con brio", "Tempo di Valse", "Tempo di Minuetto", "Moderato assai", "Presto agitato",
@@ -281,14 +298,14 @@ def dynamic(rng):
 
 # --------------------------------------------------------------------------- drawing
 class Synth:
-    def __init__(self, rng=None, n_backgrounds=1200, held_out_fonts=False, split="train", log=print):
+    def __init__(self, rng=None, n_backgrounds=1200, held_out_fonts=False, split=CLEAN_TRAIN, log=print):
         self.rng = rng or random.Random(0)
         self.fonts = Fonts(held_out_fonts)
         self.bgs = self._backgrounds(n_backgrounds, split, log)
 
     # ---- backgrounds: strips of real systems, their text blanked out
     def _backgrounds(self, n, split, log):
-        src = os.path.join(DATA, split)
+        src = os.path.join(DATA, check_clean(split))
         names = sorted(f for f in os.listdir(src) if f.endswith(".json") and f[:-5].isdigit())
         rnd = random.Random(12345)
         names = rnd.sample(names, min(len(names), n))

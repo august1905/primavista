@@ -40,8 +40,17 @@ FLAT_STEPS_T = [4, 7, 3, 6, 2, 5, 1]        # B E A D G C F
 REST_TYPE = {"rest_whole": "whole", "rest_half": "half", "rest_quarter": "quarter", "rest_8th": "eighth",
              "rest_16th": "16th", "rest_32nd": "32nd", "rest_64th": "64th", "rest_multi": "whole"}
 FLAG_N = {"flag_8th": 1, "flag_16th": 2, "flag_32nd": 3, "flag_64th": 4}
+READ_OVER_CLASS = 0.95
 TUPLET_N = {"tuplet_2": 2, "tuplet_3": 3, "tuplet_4": 4, "tuplet_5": 5, "tuplet_6": 6, "tuplet_7": 7,
             "tuplet_9": 9}
+# A tuplet number the network was unsure of (Detections.weak, see
+# reader.WEAK_TUPLET) counts where the text reader reads the same number in
+# its box with at least WEAK_CONF, the number is one of WEAK_NUMBERS (not a 2
+# or 4: fingers and letters read as those), and the box is clear: little ink
+# (not inside a beam), no other symbol, text or notehead over it. It must
+# then sit over a beam group whose length it divides.
+WEAK_NUMBERS = (3, 5, 6, 7, 9)
+WEAK_CONF = 0.9
 OTTAVA = {"ottava_8va": 1, "ottava_8vb": -1, "ottava_15ma": 2, "ottava_15mb": -2}
 
 
@@ -375,6 +384,9 @@ class Assembler:
         self.state = dict(state or {})
         self.log = []
         self._ts_tuplet_ids = set()     # tuplet glyphs read as time digits
+        self._num_reads = {}            # id(glyph) -> (number, confidence): text.read_numbers
+        self.tuplet_read = set()        # tuplet-number glyphs whose number the text reader read
+        self.tuplet_digit_ids = set()   # "fingering" boxes taken as tuplet numbers
         self.notes_info = []
 
     # ------------------------------------------------------------------ helpers
@@ -403,6 +415,7 @@ class Assembler:
         self._clefs_keys_times()
         self._attach_heads_to_stems()
         self._stems_to_free_heads()
+        self._stems_under_beams()
         self.cut_rows = sorted(set(self.cut_rows) | set(self._stem_cliffs()))
         self._beams()
         self._flags()
@@ -665,10 +678,21 @@ class Assembler:
         on the k-th line from the staff (or hanging past it), not by the
         staff's spacing carried on (a scan's ledger lines run a little wider
         or narrower than its staff lines, and a head two lines out lands
-        half a step off). Kept only within a step of the spacing's guess.
-        Regression: OLiMPiC dev, C4 on its ledger line read as B3, G1 as F1."""
+        half a step off). The lines are first found in the ink beside the
+        head (_ledger_ink): when they are evenly spaced, as ledger lines
+        are, the count decides whatever the staff's spacing guessed (an
+        edition's ledger lines may run 1.4 spaces apart). Else the
+        ledger_line mask's lines, kept only within a step of the spacing's
+        guess. Regression: OLiMPiC dev, C4 on its ledger line read as B3,
+        G1 as F1; B3 and G3 hanging under ledger lines 1.4 spaces apart
+        read as A3 and E3."""
         st = int(round(sf))
-        if ledger is None or -1.4 <= sf <= 9.4:
+        if -1.4 <= sf <= 9.4:
+            return st
+        ink = self._ledger_ink_step(h, s, sf)
+        if ink is not None:
+            return ink
+        if ledger is None:
             return st
         il = self.il
         H, W = ledger.shape[:2]
@@ -705,6 +729,75 @@ class Assembler:
                 return st
             new = base + sign * (2 * n + 1)
         return new if abs(new - sf) <= 1.0 else st
+
+    def _ledger_ink(self, h, s, below):
+        """The ledger lines of head h beyond staff s (below or above it),
+        from the ink: rows dark on both sides of the head, in the quarter
+        space just past its box (a ledger line runs on past its head, often
+        by only a fifth of a space; a stem darkens one side only), from the
+        staff outward, as distances from the staff's edge. None where that
+        cannot be read: no image, the column at the image's edge, or a dark
+        run thicker than a line (a beam, another head). Regression: OLiMPiC
+        dev, a C6 on its second line above the staff (the line through the
+        head missed, the head taken to hang past the first) read as B5."""
+        img = self.img
+        if img is None or img.ndim != 2:
+            return None
+        il = self.il
+        H, W = img.shape
+        edge = s.bottom_at(h.x) if below else s.top_at(h.x)
+        ya, yb = (edge + 0.4 * il, h.y + 0.9 * il) if below else (h.y - 0.9 * il, edge - 0.4 * il)
+        ya, yb = int(round(max(0, ya))), int(round(min(H, yb)))
+        w = max(3, int(round(0.25 * il)))
+        xl1, xr0 = int(round(h.x0)), int(round(h.x1))
+        xl0, xr1 = xl1 - w, xr0 + w
+        if yb - ya < 3 or xl0 < 0 or xr1 > W:
+            return None
+        dark = img[ya:yb] < 160
+        rows = (dark[:, xl0:xl1].mean(1) >= 0.5) & (dark[:, xr0:xr1].mean(1) >= 0.5)
+        runs, run = [], []
+        for i, r in enumerate(rows):
+            if r:
+                run.append(ya + i)
+            elif run:
+                runs.append(run)
+                run = []
+        if run:
+            runs.append(run)
+        if any(len(r) > max(3, 0.4 * il) for r in runs):
+            return None
+        return sorted(abs(sum(r) / len(r) - edge) for r in runs)
+
+    def _ledger_ink_step(self, h, s, sf):
+        """_ledger_step from the ink: the head's step counted on its ledger
+        lines when they are lines of one ledger grid (the first 0.8-1.6
+        spaces from the staff, the others as far apart, within a fifth) and
+        the head sits on the grid (on a line, or hanging past one by about
+        half its spacing); None otherwise."""
+        below = sf < 4
+        d = self._ledger_ink(h, s, below)
+        if not d:
+            return None
+        il = self.il
+        g = d[0]
+        if not 0.8 * il <= g <= 1.6 * il:
+            return None
+        if any(abs((b - a) - g) > 0.2 * g for a, b in zip(d, d[1:])):
+            return None
+        edge = s.bottom_at(h.x) if below else s.top_at(h.x)
+        dist = abs(h.y - edge)
+        sign, base = (-1, 0) if below else (1, 8)
+        # (lines past the head: a lower chord note's, on the same grid)
+        on = [k for k, dk in enumerate(d) if abs(dk - dist) <= 0.3 * g]
+        if on:
+            new = base + sign * 2 * (on[0] + 1)
+        else:
+            n = sum(1 for dk in d if dk < dist)
+            if not n or not 0.25 * g <= dist - d[n - 1] <= 0.8 * g:
+                return None
+            new = base + sign * (2 * n + 1)
+        grid = base + sign * 2 * dist / (d[-1] / len(d))   # its place on the lines' grid
+        return new if abs(new - grid) <= 0.6 else None
 
     # ------------------------------------------------------------------ clefs, keys, times
     def _clefs_keys_times(self):
@@ -1555,6 +1648,79 @@ class Assembler:
             return None
         return float((col[light] < side[light] - 30).mean())
 
+    def _stems_under_beams(self):
+        """A black head with no stem in a beamed group, its stem's column
+        under the group's beam: two stems of one direction near it (either
+        side of it, or the two nearest on one side, at the group's end) have
+        their ends on one beam, which runs on, unbroken, to the head's stem
+        column where those ends put it. Its stem went unseen (a thin stem on
+        a light scan): it gets that stem, from the beam to the head (with the
+        stemless heads of its column: a chord); the beams are then counted on
+        it as on any stem. Regression: OLiMPiC dev, beamed triplet 8ths whose
+        stems the net missed: those notes read as quarters, the groups as two
+        8ths (no triplet offered), the bars overfull."""
+        il = self.il
+        m = self.bin("beam")
+        if m is None:
+            return
+        H, W = m.shape
+        free = [h for h in self.heads if not h.stems and h.kind == "black" and not h.small]
+        if not free:
+            return
+        ws = [s.w for s in self.stems if s.heads]
+        sw = float(np.median(ws)) if ws else 1.0
+
+        def beam_at(x, y):
+            # (a stem's line may fall just beside its beam's end)
+            x0, x1 = int(max(0, x - 0.25 * il)), int(min(W, x + 0.25 * il + 1))
+            y0, y1 = int(max(0, y - 0.6 * il)), int(min(H, y + 0.6 * il))
+            return x1 > x0 and y1 > y0 and bool((m[y0:y1, x0:x1] > 0).any())
+
+        def joined(xa, ya, xb, yb):
+            return all(beam_at(xa + (xb - xa) * t, ya + (yb - ya) * t) for t in (0.0, 0.25, 0.5, 0.75, 1.0))
+        done = set()
+        for h in sorted(free, key=lambda h: (h.x, h.y)):
+            if id(h) in done:
+                continue
+            for d in ("up", "down"):
+                sx = h.x1 - 0.5 * sw if d == "up" else h.x0 + 0.5 * sw
+                near = [s for s in self.stems if s.dir == d and s.heads and 0.3 * il < abs(s.x - h.x) < 20.0 * il
+                        and any(o.staff == h.staff for o, _ in s.heads)]
+                L = sorted((s for s in near if s.x < h.x), key=lambda s: -s.x)
+                R = sorted((s for s in near if s.x > h.x), key=lambda s: s.x)
+                # (the nearest within 12 interlines: the beam, unbroken, decides)
+                L = L if L and h.x - L[0].x < 12.0 * il else []
+                R = R if R and R[0].x - h.x < 12.0 * il else []
+                pairs = ([(L[0], R[0])] if L and R else []) + ([(R[0], R[1])] if len(R) > 1 else []) + \
+                    ([(L[1], L[0])] if len(L) > 1 else [])
+                hit = None
+                for a, b in pairs:
+                    ya, yb = a.end_y(), b.end_y()
+                    ye = ya + (yb - ya) * (sx - a.x) / max(1e-6, b.x - a.x)
+                    length = (h.y - ye) if d == "up" else (ye - h.y)
+                    if not (2.0 * il <= length <= 5.5 * il):
+                        continue
+                    nx = a if abs(a.x - sx) <= abs(b.x - sx) else b
+                    if joined(a.x, ya, b.x, yb) and joined(nx.x, nx.end_y(), sx, ye):
+                        hit = ye
+                        break
+                if hit is None:
+                    continue
+                ye = hit
+                # (the stemless heads of its column: a chord)
+                col = [o for o in free if id(o) not in done and abs(o.x - h.x) <= 0.3 * il and o.staff == h.staff]
+                ys = [o.y for o in col]
+                st = Stem(sx, ye if d == "up" else min(ys), max(ys) if d == "up" else ye, sw,
+                          max([s.id for s in self.stems] + [-1]) + 1)
+                st.dir = d
+                side = "L" if d == "up" else "R"
+                for o in col:
+                    st.heads.append((o, side))
+                    o.stems.append((st, side))
+                    done.add(id(o))
+                self.stems.append(st)
+                break
+
     def _split_shared_stem_lines(self):
         """Two voices a unison (or the upper voice above) apart, heads offset so
         the up stem of the left head and the down stem of the right head fall on
@@ -1666,6 +1832,16 @@ class Assembler:
         # set the thickness, and the treble's two beams counted four)
         th = th or clipped
         beam_th = float(np.median(th)) if th else 0.5 * il
+        if beam_th > 1.2 * il:
+            # no beam is 1.2 spaces thick: the typical run is two beams merged
+            # (a system of 16ths, its beams printed close: two half-space
+            # beams and their quarter-space gap make 1.25): one beam is half
+            # of it less the gap between them. Regression: OLiMPiC dev,
+            # sextuplet 16ths under merged double beams read as 8ths
+            # (runs 1.3 spaces thick), the bars overfull and notes dropped.
+            # Runs of 1.0-1.15 spaces are thick single beams (scans whose
+            # beams read so lost notes when halved)
+            beam_th = max(0.4 * il, (beam_th - 0.25 * il) / 2)
         self.beam_th = beam_th
         # one beam group is one voice: two of its stems never share a column. Two
         # beams that touch (crowded staves) are split by stem direction.
@@ -2613,9 +2789,139 @@ class Assembler:
         self.chords = chords
 
     # ------------------------------------------------------------------ tuplets
+    def _number_reads(self):
+        """{id(glyph): (number, confidence)} of the tuplet-number and
+        fingering boxes, read by the text reader before the rhythm is solved
+        (text.read_numbers); opts "number_reads" gives them. None for truth
+        or toy detections (their classes are the numbers) or with the text
+        step off."""
+        o = self.opts
+        if "number_reads" in o:
+            return dict(o["number_reads"] or {})
+        if not o.get("text", True) or self.d.source in ("truth", "toy"):
+            return {}
+        try:
+            from . import text
+            return text.read_numbers(self.img, self.d.glyphs, self.il, extra=[sp[0] for sp in self._weak_spots()])
+        except Exception as e:  # noqa: BLE001
+            self.log.append(f"tuplet numbers not read: {type(e).__name__}: {e}")
+            return {}
+
+    def _weak_spots(self):
+        """The weak tuplet-number candidates (Detections.weak) grouped by
+        place, surest first in each; places a sure number holds are left out."""
+        il = self.il
+        weak = [g for g in getattr(self.d, "weak", None) or () if g.cls in TUPLET_N or g.cls == "tuplet_other"]
+        if not weak:
+            return []
+        sure = [g for g in self.d.glyphs if g.cls.startswith("tuplet_") and g.cls != "tuplet_bracket"]
+        spots = []
+        for g in sorted(weak, key=lambda q: -q.score):
+            if any(abs(g.cx - k.cx) <= 0.5 * il and abs(g.cy - k.cy) <= 0.5 * il for k in sure):
+                continue
+            for sp in spots:
+                if abs(g.cx - sp[0].cx) <= 0.5 * il and abs(g.cy - sp[0].cy) <= 0.5 * il:
+                    sp.append(g)
+                    break
+            else:
+                spots.append([g])
+        return spots
+
+    def _weak_numbers(self):
+        """[(glyph, number)] of the weak candidates that count (WEAK_NUMBERS):
+        one new tuplet-number glyph per place."""
+        from . import detections as _d
+        il = self.il
+        out = []
+        H, W = self.img.shape[:2]
+        others = [g for g in self.d.glyphs if g.score >= 0.3 and g.cls != "tuplet_bracket"]
+        masks = [m for m in (self.d.masks.get(n) for n in ("beam", "text", "notehead_any")) if m is not None]
+        for sp in self._weak_spots():
+            g = sp[0]
+            r = self._num_reads.get(id(g))
+            if r is None or r[1] < WEAK_CONF or r[0] not in WEAK_NUMBERS:
+                continue
+            if r[0] not in {TUPLET_N.get(q.cls) for q in sp} and not any(q.cls == "tuplet_other" for q in sp):
+                continue            # the network did not see this number here
+            x0, y0, x1, y1 = int(max(0, g.x0)), int(max(0, g.y0)), int(min(W, g.x1 + 1)), int(min(H, g.y1 + 1))
+            if x1 - x0 < 2 or y1 - y0 < 2 or g.y0 < 0.3 * il or g.y1 > H - 0.3 * il:
+                continue
+            if float((self.img[y0:y1, x0:x1] < 128).mean()) > 0.5:
+                continue            # beam or notehead ink, not a digit's strokes
+            if any(float(m[y0:y1, x0:x1].mean()) >= 0.25 for m in masks):
+                continue
+            area = max(1e-6, g.w * g.h)
+            if any(max(0.0, min(g.x1, o.x1) - max(g.x0, o.x0)) * max(0.0, min(g.y1, o.y1) - max(g.y0, o.y0))
+                   > 0.3 * area for o in others):
+                continue            # a rest, letter, accidental... read as a digit
+            n = r[0]
+            ng = _d.Glyph(f"tuplet_{n}" if f"tuplet_{n}" in TUPLET_N else "tuplet_other", g.cx, g.cy, g.w, g.h,
+                          max(q.score for q in sp), None, {"weak": True})
+            out.append((ng, n))
+            self._weak_used.add(id(g))
+        return out
+
+    def _weak_digit_list(self):
+        """The weak candidates _weak_numbers did not take whose box the text
+        reader still read as a number: weak evidence for an unmarked-tuplet
+        reading of the beam group they sit over (utup_weak, _digit_over),
+        left to the bar's arithmetic rather than dropped."""
+        from .text import NUMBER_CONF
+        out = []
+        for sp in self._weak_spots():
+            g = sp[0]
+            r = self._num_reads.get(id(g))
+            if id(g) in self._weak_used or r is None or r[1] < NUMBER_CONF or not 2 <= r[0] <= 15:
+                continue
+            out.append(g)
+        return out
+
+    # the text reader's confidence and the network's class score are not on
+    # one scale: its reading is taken over the class (as the free one of the
+    # two readings) only where it is surer and very sure (OLiMPiC dev: of 16
+    # disagreements read at 0.92 or more, 13 readings right, 1 class; bench:
+    # a worn 3 read as a 7 at 0.89)
+    def _tuplet_number(self, g):
+        """The tuplet number glyph g stands for, or None: its class's number,
+        or, where the text reader read another number in its box, the surer
+        of the two (a 9 the network calls a 3), the other kept in
+        tuplet_alt for the bar's arithmetic to choose between them; for a
+        box the network could only call some tuplet number, the number the
+        text reader read surely. (A "fingering" box reading a number is only
+        evidence for an unmarked tuplet of the group under it: _digit_over.)"""
+        from .text import NUMBER_CONF
+        rc = self._num_reads.get(id(g))
+        r = rc[0] if rc is not None and rc[1] >= NUMBER_CONF else None
+        n = TUPLET_N.get(g.cls)
+        if n is not None:
+            if r == n:
+                self.tuplet_read.add(id(g))
+            elif r is not None and 2 <= r <= 15:
+                # the two disagree: neither is sure enough to make ignoring
+                # the number dearer
+                sure, other = (r, n) if rc[1] > g.score and rc[1] >= READ_OVER_CLASS else (n, r)
+                self.tuplet_alt[id(g)] = other
+                return sure
+            return n
+        if g.cls == "tuplet_other" and r is not None and 2 <= r <= 15:
+            self.tuplet_read.add(id(g))
+            return r
+        return None
+
     def _tuplets(self):
         il = self.il
         self.tuplet_glyphs = []
+        self._num_reads = self._number_reads()
+        self.tuplet_read, self.tuplet_digit_ids, self.tuplet_alt = set(), set(), {}
+        numbered = [g for g in self.glyphs("tuplet_", min_score=0.4) if g.cls != "tuplet_bracket"]
+        num = {id(g): self._tuplet_number(g) for g in numbered}
+        self._weak_used = set()
+        for g, n in self._weak_numbers():
+            numbered.append(g)
+            num[id(g)] = n
+            self.tuplet_read.add(id(g))
+        self._weak_digits = self._weak_digit_list()
+        self._utup_digit = {}           # id(fingering box) -> (box, events): taken as an unmarked tuplet's number?
         brm = self.bin("tuplet_bracket")
         brackets = []
         if brm is not None:
@@ -2642,15 +2948,15 @@ class Assembler:
         # a 6 and a 5) yields to its surer reading. Regression: OLiMPiC dev,
         # the weaker 5 took five of six sextuplet 16ths, its 6 the sixth
         nums, dup = [], set()
-        for g in sorted(self.glyphs("tuplet_", min_score=0.4), key=lambda q: -q.score):
-            if TUPLET_N.get(g.cls) is None or id(g) in self._ts_tuplet_ids:
+        for g in sorted(numbered, key=lambda q: -q.score):
+            if num[id(g)] is None or id(g) in self._ts_tuplet_ids:
                 continue
             if any(abs(g.cx - k.cx) <= 0.5 * il and abs(g.cy - k.cy) <= 0.5 * il for k in nums):
                 dup.add(id(g))
             else:
                 nums.append(g)
-        for g in self.glyphs("tuplet_", min_score=0.4):
-            n = TUPLET_N.get(g.cls)
+        for g in numbered:
+            n = num[id(g)]
             if n is None or id(g) in self._ts_tuplet_ids or id(g) in dup:
                 continue
             br = None
@@ -4175,6 +4481,16 @@ class Assembler:
             else:
                 opts = [rhythm.GroupOpt(F(b, a), (a, b) if a != b else None, feat={"tup_alt": c} if c else {})
                         for a, b, c in tuplet_options(hint.num, compound)]
+                if hint.alt:
+                    # the other of two readings of the number (the network's
+                    # class, the text reader's), at a cost
+                    have = {o.tuplet for o in opts}
+                    for a, b, c in tuplet_options(hint.alt, compound):
+                        t = (a, b) if a != b else None
+                        if t not in have:
+                            have.add(t)
+                            f = {"tup_other": 1, "tup_alt": c} if c else {"tup_other": 1}
+                            opts.append(rhythm.GroupOpt(F(b, a), t, feat=f))
                 if not any(o.tuplet is None for o in opts):
                     opts.append(rhythm.GroupOpt(1, None, feat={"tup_ignore": 1}))
             groups[gkey] = opts
@@ -4185,7 +4501,10 @@ class Assembler:
         for e in evs:
             if e.beam_group is not None and id(e) not in gid_of:
                 bg.setdefault(e.beam_group, []).append(e)
-        digits = [g for g in self.glyphs("fingering", "tuplet_", min_score=0.3) if id(g) not in self._ts_tuplet_ids]
+        digits = [g for g in self.glyphs("fingering", "tuplet_", min_score=0.3)
+                  if id(g) not in self._ts_tuplet_ids and id(g) not in self.tuplet_digit_ids]
+        weak_digits = getattr(self, "_weak_digits", [])
+        digits += weak_digits
         cand = []
         taken = set()
         for b, es in bg.items():
@@ -4237,20 +4556,31 @@ class Assembler:
         for b, es, units, extra in cand:
             # a digit over the middle of the group, past its beam (a tuplet
             # number the network took for a fingering, or scored low)
-            hint = self._digit_over(es, digits)
+            hint = self._digit_over(es, digits, units)
             share = 1.0 / max(1, same.get(shape(es), 1))
+            if hint is not None and hint.cls == "fingering":
+                self._utup_digit.setdefault(id(hint), (hint, es))
 
             def uopt(ratio, tup, name, digit=True):
                 f = {name: share}
                 if extra:
                     f["utup_rest"] = 1
-                if hint and digit:
-                    f["utup_digit"] = 1
+                if hint is not None and digit:
+                    f["utup_weak" if any(hint is q for q in weak_digits) else "utup_digit"] = 1
                 return rhythm.GroupOpt(ratio, tup, feat=f)
             opts = [rhythm.GroupOpt(1, None, 0.0)]
             if units.denominator == 1:
                 nu = int(units)
-                if nu % 3 == 0:
+                from .text import NUMBER_CONF
+                rd = self._num_reads.get(id(hint)) if hint is not None else None
+                dn = rd[0] if rd is not None and rd[1] >= NUMBER_CONF else None
+                if nu % 3 == 0 and dn in (6, 9, 12) and nu % dn == 0:
+                    # the digit's own grouping (six in the time of four), as
+                    # dear as triplets, which lose the digit's evidence
+                    a_, b_ = standard_ratio(dn, compound)
+                    opts.append(uopt(F(b_, a_), (a_, b_), "utup_3"))
+                    opts.append(uopt(F(2, 3), triplet_ratio(es), "utup_3", digit=False))
+                elif nu % 3 == 0:
                     opts.append(uopt(F(2, 3), triplet_ratio(es), "utup_3"))
                 if nu in (5, 10):
                     opts.append(uopt(F(4, 5), (5, 4), "utup_5"))
@@ -4317,26 +4647,33 @@ class Assembler:
                 return r
         return None
 
-    def _digit_over(self, es, digits):
-        """A digit-sized glyph centred over the group, past the beam on the
-        stem side: where a tuplet number is printed."""
+    def _digit_over(self, es, digits, units=None):
+        """The first digit-sized glyph centred over the group, past the beam
+        on the stem side (where a tuplet number is printed), or None. A digit
+        the text reader read surely counts only when it counts the group's
+        `units` (a 3 or 6 over six 16ths; a 2 or 4 there is a fingering)."""
+        from .text import NUMBER_CONF
         il = self.il
         ch = [e for e in es if e.kind == "chord" and e.stem_y and e.stem in ("up", "down")]
         if len(ch) < 2:
-            return False
+            return None
         x0, x1 = min(e.x for e in es), max(e.x for e in es)
         up = sum(e.stem == "up" for e in ch) >= len(ch) / 2
         ys = [e.stem_y[0] if e.stem == "up" else e.stem_y[1] for e in ch]
         for g in digits:
             if g.h > 2.2 * il or g.w > 2.0 * il:
                 continue
+            r = self._num_reads.get(id(g))
+            if r is not None and r[1] >= NUMBER_CONF and units is not None and \
+                    (r[0] < 3 or units.denominator != 1 or int(units) % r[0]):
+                continue
             if abs(g.cx - (x0 + x1) / 2) > 0.5 * il + 0.2 * (x1 - x0):
                 continue
             # the beam's end y under the digit
             yb = float(np.interp(g.cx, [e.x for e in ch], ys))
             if (up and 0.2 * il <= yb - g.cy <= 3.0 * il) or (not up and 0.2 * il <= g.cy - yb <= 3.0 * il):
-                return True
-        return False
+                return g
+        return None
 
     def _pushed_x(self, e, evs):
         """x of the head that pushed e's head aside, if any: a chord of another
@@ -4400,6 +4737,7 @@ class Assembler:
         for g, n, br in self.tuplet_glyphs:
             if not (m.x0 <= g.cx < m.x1 + 0.5 * il):
                 continue
+            alt = self.tuplet_alt.get(id(g), 0)
             # candidate events: near the number horizontally, on its side
             if br is not None:
                 xa, xb = br[0] - 0.3 * il, br[2] + 0.3 * il
@@ -4423,12 +4761,24 @@ class Assembler:
                 near = sorted(found.values(), key=lambda t: t[0])
                 best = near[0] if near else None
 
-                def fits(grp):
+                def fits(grp, k=None):
                     ws = [c.written for o in grp for c in o.cands[:1]]
                     u = sum(ws) / min(ws) if ws and min(ws) > 0 else F(0)
-                    return u.denominator == 1 and u > 0 and int(u) % n == 0
+                    return u.denominator == 1 and u > 0 and int(u) % (k or n) == 0
+                if alt and best is not None and not fits(best[1]) and fits(best[1], alt):
+                    # of two readings of the number, the one the group's
+                    # units count chooses its events
+                    n, alt = alt, n
                 if best is not None and not fits(best[1]):
                     best = next((t for t in near[1:] if t[0] <= best[0] + 1.5 * il and fits(t[1])), best)
+                if (g.flags or {}).get("weak"):
+                    # an unsure number: only over (or under the noteheads of)
+                    # a beam group its number divides
+                    near = sorted(((min([t[0]] + [abs(g.cy - o.y) for o in t[1]]), t[1]) for t in found.values()),
+                                  key=lambda t: t[0])
+                    best = next((t for t in near if fits(t[1])), None)
+                    if best is None or best[0] > 4 * il:
+                        continue
                 if best is not None and best[0] <= 4 * il:
                     pool = self._with_rests(best[1], evs, n)
                 else:
@@ -4456,7 +4806,8 @@ class Assembler:
             for e in ch:
                 used.add(id(e))
             hints.append(TupletHint(num=n, x=g.cx, y=g.cy, staff=ch[0].staff, events=ch, bracket=br is not None,
-                                    score=g.score))
+                                    score=g.score, read=id(g) in self.tuplet_read,
+                                    alt=alt))
         for b in getattr(self, "free_brackets", []):
             bx, by = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
             if not (m.x0 <= bx < m.x1):
@@ -5021,6 +5372,9 @@ def _attach_text(a, res):
     opts = a.opts or {}
     if not opts.get("text", True):
         return
+    for g, es in getattr(a, "_utup_digit", {}).values():
+        if any(getattr(e, "tuplet", None) for e in es):
+            a.tuplet_digit_ids.add(id(g))       # the bar's arithmetic took it as the group's number
     try:
         text.attach(a, res, items=opts.get("text_items"))
     except Exception as e:  # noqa: BLE001

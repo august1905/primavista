@@ -72,10 +72,12 @@ HAND = {
     # ---- tuplet groups
     "tup_alt": 1.0,          # a printed number read another way (x its option cost 1-2)
     "tup_ignore": 5.0,       # a printed number read as no tuplet
+    "tup_other": 1.5,        # a number the network and the text reader read differently, read as the less sure
     "brk_plain": 2.5, "brk_3": 0.5, "brk_5": 1.0, "brk_7": 1.0, "brk_2": 1.0,   # a bracket without number
     "utup_3": 3.5, "utup_5": 4.5, "utup_7": 5.0, "utup_2": 5.0,   # a beam group as an unmarked tuplet
     "utup_rest": 0.5,        # ... taking in the voice's rest beside it
     "utup_digit": -2.0,      # ... under a digit read as a fingering
+    "utup_weak": -1.0,       # ... under a number the network was unsure of but the text reader read
 }
 NAMES = list(HAND)
 # charges about where events sit and how long the bar is, not misreads of an event

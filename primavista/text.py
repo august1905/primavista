@@ -28,6 +28,7 @@ import math
 import os
 import re
 import threading
+from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
 
@@ -88,6 +89,11 @@ DYNAMICS = ("pppppp", "ppppp", "pppp", "ppp", "pp", "p", "mp", "mf", "f", "ff", 
             "ffffff", "fp", "fz", "sf", "sfp", "sfpp", "sfz", "sfzp", "sffz", "rf", "rfz", "pf", "n")
 DYNAMIC_LEVEL = {"pppppp": 5, "ppppp": 8, "pppp": 12, "ppp": 23, "pp": 36, "p": 49, "mp": 62, "mf": 76, "f": 89,
                  "ff": 102, "fff": 115, "ffff": 127, "fffff": 140, "ffffff": 150}
+# a line of lyrics is written only when it is one: at least this many
+# syllables at one height under a staff, each read with at least LYRIC_MIN_CONF
+# (a lone word boxed as a lyric is a misdetection far more often than a verse)
+LYRIC_MIN_LINE = 3
+LYRIC_MIN_CONF = 0.5
 H_OUT = 32           # crop height fed to the network (px)
 MAX_W = 640          # widest crop (px)
 MIN_W = 16
@@ -363,7 +369,7 @@ def decode(kind, lp):
 
 # words of music (tempo, character, playing, jumps): a reading close to one
 # of them that the network finds about as likely is taken as that word
-TERMS = """a tempo|accel.|accelerando|ad lib.|adagio|affettuoso|agitato|al fine|alla marcia|allargando|allegretto|
+BASE_TERMS = """a tempo|accel.|accelerando|ad lib.|adagio|affettuoso|agitato|al fine|alla marcia|allargando|allegretto|
 allegro|amabile|andante|andantino|animato|appassionato|assai|attacca|ben marcato|brillante|calando|cantabile|
 con anima|con brio|con fuoco|con moto|con pedale|con sord.|D.C. al Fine|D.C. al Coda|D.S. al Fine|D.S. al Coda|
 D.C.|D.S.|dolce|dolcissimo|dolente|energico|espress.|espressivo|Fine|giocoso|grave|grazioso|largo|larghetto|
@@ -378,7 +384,31 @@ Bewegt|Sehr langsam|Etwas bewegt|ausdrucksvoll|Lent|Vif|Modéré|Très lent|Anim
 decresc.|crescendo|diminuendo|sempre legato|più lento|meno f|sempre p|sempre f|l'istesso tempo|
 Allegro moderato|Allegro vivace|Allegro con brio|Allegro ma non troppo|Andante con moto|Andante cantabile|
 Adagio cantabile|Andante sostenuto|Lento assai|Moderato assai|Tempo di Valse|Tempo di Minuetto"""
-TERMS = sorted({t.strip() for t in TERMS.replace("\n", "").split("|") if t.strip()})
+BASE_TERMS = sorted({t.strip() for t in BASE_TERMS.replace("\n", "").split("|") if t.strip()})
+# ... and the words of directions printed in at least 10 of 49,683 PDMX
+# scores checked against every benchmark (train/text_glossary.py)
+MINED_TERMS = """cresc.|dim.|rit.|Fine|Andante|Allegro|a tempo|Moderato|Adagio|Allegretto|D.C. al Fine|Swing|To Coda|dolce|
+rall.|Chorus|D.S. al Coda|Presto|poco rit.|Lento|Slow|Vivace|Largo|pizz.|accel.|D.S. al Fine|arco|Refrain|
+Andantino|Tempo I|Intro|Maestoso|simile|Verse|Rit.|marcato|legato|ten.|D.C. al Coda|Solo|poco cresc.|
+Allegro moderato|poco|rit|Grave|ritard.|Segno|sempre|Trio|molto rit.|Fuga|leggiero|Prestissimo|ritardando|
+molto|espress.|Larghetto|sic|Gigue|Coda|shake|Sarabande|dolcissimo|Fine.|poco rall.|a Tempo|A tempo|
+Praeludium|espressivo|Courante|Allemande|cres.|una corda|subito|dimin.|riten.|Slowly|Più mosso|morendo|Bridge|
+rubato|Lent|Quick|espr.|sim.|ritard|accelerando|Tutti|cresc. molto|Moderate|Lively|molto cresc.|cantabile|
+crescendo|Andante.|Moderate.|Allegretto.|pizz|pesante|Tempo I.|A Tempo|CHORUS|Rubato|Slower|moderato|
+poco a poco cresc.|stringendo|Bass|slow|rallentando|loco|tranquillo|ritenuto|Strathspey.|Meno mosso|ad lib.|
+Tempo|decresc.|Instrument change|andante|poco a poco|allargando|Brisk|Dolce|lento|Allegro vivace|TRIO|Rall.|
+smorz.|poco accel.|cresc|Slow.|Cantabile|smorzando|Tenor|Moderato.|dolciss.|stacc.|let ring|Alto|
+Andante con moto|Reel.|Andante sostenuto|tre corde|appassionato|sub.|Piano|and|marc.|poco rit|Allegro.|Outro|
+Tranquillo|variations|CODA|sempre cresc.|meno mosso|sempre legato|cresc. poco a poco|Ritardando|adagio|
+Allegro Moderato|molto rall.|rallent.|rest added|Prelude|Cédez|chorus|glissando|staccato|Menuet|solo|in tempo|
+Animato|Vivo|a tempo.|tempo|Straight|rit...|calando|Editorial suggestion|Ped.|expressif|dol.|lunga|più cresc.|
+Adagio.|cres|Fast|Cadence|più|Cadenza|colla voce|sostenuto|bar line added|rit. molto|Break|scherzando|rall|
+Interlude|Con moto|SEGUE|molto dim.|Grandioso|qu's|Sym|risoluto|Introduction|con fuoco|Freely|marcatissimo|
+un peu en dehors|energico|Langsam|Theme|segno|Ballad|Pizz.|Tempo primo|meno|sotto voce|Cantus|Medius|
+Allegro molto|All|Poco meno mosso|Strophe|grazioso|ad libitum|FIN|sempre staccato|più mosso|dim. e rall.|
+non legato|div.|poco rallent.|piano|Mouv|Un peu retenu|segue|allarg.|Coro|Intro.|L'istesso tempo|agitato|
+Accel.|Sostenuto|Allegro assai|très doux|etc.|Retenu"""
+TERMS = sorted(set(BASE_TERMS) | {t.strip() for t in MINED_TERMS.replace("\n", "").split("|") if t.strip()})
 _TERM_FORMS = sorted({f for t in TERMS for f in (t, t[:1].upper() + t[1:], t.lower())
                       if all(c in CHAR_INDEX for c in f)})
 LEXICON_MARGIN = 4.0      # nats a word of music may be less likely than the reading
@@ -404,14 +434,41 @@ def _edits(a, b):
 _NEAR = {}
 
 
+_LOWERED = {}
+
+
+def _lowered(forms):
+    """{lower-case form: (its letters, the forms)} of a list of forms."""
+    key = (id(forms), len(forms))
+    got = _LOWERED.get(key)
+    if got is None:
+        got = {}
+        for f in forms:
+            low = f.lower()
+            if low not in got:
+                got[low] = (Counter(low), [])
+            got[low][1].append(f)
+        _LOWERED[key] = got
+    return got
+
+
 def _near(word, forms):
     """The forms within a third of `word`'s length in edits (at least one)."""
     key = (word, len(forms), forms[0] if forms else "")
     got = _NEAR.get(key)
     if got is None:
         n, lw = len(word), word.lower()
-        got = [f for f in forms if abs(len(f) - n) <= 0.34 * n + 1
-               and _edits(f.lower(), lw) <= max(1, int(0.34 * n))]
+        k = max(1, int(0.34 * n))
+        bag = Counter(lw)
+        got = []
+        for low, (cnt, fs) in _lowered(forms).items():
+            if abs(len(low) - n) > 0.34 * n + 1:
+                continue
+            # letters one has and the other lacks: a bound below the edits
+            if max(sum((cnt - bag).values()), sum((bag - cnt).values())) > k:
+                continue
+            if _edits(low, lw) <= k:
+                got.extend(fs)
         if len(_NEAR) < 20000:
             _NEAR[key] = got
     return got
@@ -600,6 +657,71 @@ def jump_sound(words):
     return None
 
 
+_PEDAL_SIGN = re.compile(r"[(\[]?\s*(ped|p[ce]d|pd|l[ce]d)\s*\.?\s*[)\]]?|[*\u2731\u273d]", re.I)
+
+
+# page furniture: a title, composer, opus, page number, running header, plate
+# number or imprint falls into a system's crop margins, above its first staff
+# or under its last. Printed music text stands close to the music: on
+# generated lines 90% of words over the first staff stand within 2.8 spaces
+# of the ink under them (99%: 5.9), under the last staff within 2.5 (3.6).
+# Farther out only a word of music (TERMS), a dynamic or a metronome mark is
+# taken as the score's
+FAR_GAP = 2.5
+# two readings of one printed text (boxes overlapping this much): the surer
+DUP_OVERLAP = 0.5
+
+
+def music_word(text):
+    """Is the reading a word of music: a dynamic, a metronome mark, a jump, a
+    pedal sign, a term of TERMS, or words that are all words of those terms?"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if t in DYNAMICS or t in _TERM_FORMS or jump_sound(t) or pedal_sign(t):
+        return True
+    v = parse_tempo(t)
+    if v and v.get("per_minute"):
+        return True
+    ws = [w.strip(".,;:()") for w in t.split()]
+    ws = [w for w in ws if w]
+    return bool(ws) and all(w in _WORD_SET or w.lower() in _WORD_SET or (len(w) < 3 and w.islower())
+                            for w in ws) and any(len(w) >= 3 for w in ws)
+
+
+def _overlap(a, b):
+    """Intersection of two boxes over the smaller one's area."""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return w * h / max(1e-6, small)
+
+
+def dedup(items, kinds=("dynamic", "text_other", "tempo_text")):
+    """The items without second readings of one printed text: of boxes of
+    these kinds overlapping by DUP_OVERLAP or more, the surest stays."""
+    keep, drop = [], set()
+    cand = sorted((it for it in items if it.kind in kinds), key=lambda it: -it.conf)
+    for i, it in enumerate(cand):
+        if id(it) in drop:
+            continue
+        for o in cand[i + 1:]:
+            if id(o) not in drop and _overlap(it.box, o.box) >= DUP_OVERLAP:
+                drop.add(id(o))
+    for it in items:
+        if id(it) not in drop:
+            keep.append(it)
+    return keep
+
+
+def pedal_sign(words):
+    """Words that are a piano pedal's sign ("Ped.", its star): the pedal
+    belongs to the marks (marks.py), not to the words."""
+    return bool(_PEDAL_SIGN.fullmatch((words or "").strip()))
+
+
 def parse(kind, text):
     """The meaning of a reading (see TextItem.value)."""
     if kind == "dynamic":
@@ -626,6 +748,38 @@ def text_glyphs(glyphs, min_score=0.3):
         k = KIND_OF_CLASS.get(g.cls)
         if k is not None and g.score >= min_score:
             out.append((k, g))
+    return out
+
+
+# a digit read this surely is taken as what it says before the rhythm is
+# solved (a tuplet's number); no finger is numbered 6 or more
+NUMBER_CONF = 0.8
+FINGER_NUMBERS = range(1, 6)
+
+
+def read_numbers(gray, glyphs, il, model=None, min_score=0.3, extra=()):
+    """The printed number of every tuplet-number box and every fingering box,
+    read before the rhythm is solved: {id(glyph): (number, confidence)}, for
+    readings that are one whole number (a "3:2" counts as its 3). A tuplet
+    number confirmed by its reading is strong evidence for its group's
+    ratio; a box the network could only call "some tuplet number" gets its
+    number; a "fingering" reading 6 or more is a tuplet number. extra:
+    more boxes to read whatever their score (numbers the network was
+    unsure of)."""
+    model = model if model is not None else load()
+    if model is None or gray is None:
+        return {}
+    sel = [g for g in glyphs if g.score >= min_score and (g.cls == "fingering" or
+                                                          (g.cls.startswith("tuplet_") and g.cls != "tuplet_bracket"))]
+    sel += list(extra)
+    if not sel:
+        return {}
+    lps = run(model, [crop(gray, (g.x0, g.y0, g.x1, g.y1), il) for g in sel], ["tuplet"] * len(sel))
+    out = {}
+    for g, lp in zip(sel, lps):
+        t, c, _ = decode("tuplet", lp)
+        if t and re.fullmatch(r"\d{1,2}(:\d{1,2})?", t):
+            out[id(g)] = (int(t.split(":")[0]), float(c))
     return out
 
 
@@ -774,7 +928,9 @@ def attach(a, res, items=None, model=None):
         if oracle:
             js = getattr(a.d, "truth", None) or {}
             bars = {r["id"]: r.get("bars") for r in js.get("rests", []) if r.get("bars")}
-        items = read(a.img, a.d.glyphs, a.il, model, oracle=oracle, truth_bars=bars)
+        taken = getattr(a, "tuplet_digit_ids", None) or ()    # "fingerings" that are tuplet numbers
+        glyphs = [g for g in a.d.glyphs if id(g) not in taken]
+        items = read(a.img, glyphs, a.il, model, oracle=oracle, truth_bars=bars)
     _Place(a, res).run(items)
     res.texts = items
     return items
@@ -794,9 +950,11 @@ def _place_cls():
     from .model import Direction, Mark
 
     class Place(_Marks):
+        _ink = None             # the music's ink boxes (for _gap), made once
+
         def run(self, items):
             by = {}
-            for it in items:
+            for it in dedup(items):
                 by.setdefault(it.kind, []).append(it)
             for it in by.get("dynamic", []):
                 self._dynamic(it, Direction)
@@ -822,6 +980,39 @@ def _place_cls():
                 return 1, "above"
             return self._staff_index_above(it.cy, it.cx), "below"
 
+        def _gap(self, it):
+            """How far (staff spaces) the text stands out from the music:
+            above the first staff, from the highest ink under it (the staff's
+            top line, a symbol, a stem's end) within a space of its sides;
+            under the last staff likewise; 0 between the staves."""
+            il = self.il
+            x0, y0, x1, y1 = it.box
+            s0, s1 = self.staves[0], self.staves[-1]
+            above = y1 <= s0.top_at(it.cx)
+            below = y0 >= s1.bottom_at(it.cx)
+            if not (above or below):
+                return 0.0
+            if self._ink is None:
+                ink = [(g.x0, g.y0, g.x1, g.y1) for g in self.a.d.glyphs
+                       if g.score >= 0.3 and g.cls not in KIND_OF_CLASS and not g.cls.startswith("tuplet")
+                       and g.cls not in ("pedal_mark", "brace", "bracket")]
+                for e in self.events:
+                    if e.kind == "chord" and e.stem_y:
+                        ink.append((e.x - 0.5 * il, e.stem_y[0], e.x + 0.5 * il, e.stem_y[1]))
+                self._ink = ink
+            near = [b for b in self._ink if b[2] >= x0 - il and b[0] <= x1 + il]
+            if above:
+                env = min([s0.top_at(x) for x in (x0, it.cx, x1)] +
+                          [b[1] for b in near if y1 - 0.5 * il < b[1]])
+                return max(0.0, (env - y1) / il)
+            env = max([s1.bottom_at(x) for x in (x0, it.cx, x1)] +
+                      [b[3] for b in near if b[3] < y0 + 0.5 * il])
+            return max(0.0, (y0 - env) / il)
+
+        def _furniture(self, it):
+            """A text far out from the music that is no word of music."""
+            return not music_word(it.text) and self._gap(it) > FAR_GAP
+
         def _on_staff(self, staff):
             return [e for e in self.events if e.staff == staff
                     or (e.kind == "chord" and any(n.staff == staff for n in e.notes))]
@@ -834,6 +1025,8 @@ def _place_cls():
 
         # -------------------------------------------------------------- directions
         def _dynamic(self, it, Direction):
+            if it.value is None and self._furniture(it):
+                return
             staff, place = self._side(it)
             evs = self._on_staff(staff) or self.events
             A = self._nearest_x(it.cx, evs, 3.0) or self._first_after(it.box[0])
@@ -845,6 +1038,8 @@ def _place_cls():
             self._direction(d)
 
         def _words(self, it, Direction):
+            if pedal_sign(it.text) or self._furniture(it):
+                return
             staff, place = self._side(it)
             evs = self._on_staff(staff) or self.events
             it.staff = staff
@@ -869,6 +1064,8 @@ def _place_cls():
         def _tempo(self, it, Direction):
             staff, place = self._side(it)
             v = it.value or {}
+            if not v.get("per_minute") and self._furniture(it):
+                return
             evs = self._on_staff(staff) or self.events
             A = self._nearest_x(it.box[0], evs, 3.0, key=lambda e: e.x_left) or \
                 self._first_after(it.box[0] - 1.0 * self.il)
@@ -939,7 +1136,11 @@ def _place_cls():
             rows = {}
             for it in items:
                 staff = self._staff_index_above(it.cy, it.cx)
-                it.staff = staff
+                it.staff = None
+                # lyrics hang below their staff: a "syllable" above the first
+                # staff, or read too unsure, is not one
+                if it.conf < LYRIC_MIN_CONF or it.box[1] < self.staves[staff - 1].bottom_at(it.cx) - 0.5 * il:
+                    continue
                 rows.setdefault(staff, []).append(it)
             for staff, its in rows.items():
                 its.sort(key=lambda it: it.cy)
@@ -951,8 +1152,14 @@ def _place_cls():
                             break
                     else:
                         lines.append([it])
+                # a verse has several syllables in a row; one to a few words
+                # at one height are a misread direction or a stray box
+                lines = [ln for ln in lines if sum(1 for o in ln if o.text.strip("-\u2010\u2011\u2013 "))
+                         >= LYRIC_MIN_LINE]
                 chords = [e for e in self._on_staff(staff) if e.kind == "chord"] or self.chords
                 for num, ln in enumerate(lines, 1):
+                    for it in ln:
+                        it.staff = staff
                     prev_hyph = False
                     last = None
                     for it in sorted(ln, key=lambda o: o.cx):

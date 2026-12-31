@@ -77,6 +77,10 @@ class Source:
         self.nrng = np.random.default_rng(seed)
         with open(crops_path, "rb") as f:
             recs = pickle.load(f)
+        if synth:                                    # training: checked folders only
+            import text_synth
+            for sp in sorted({r.get("split", "") for r in recs}):
+                text_synth.check_clean(sp)
         self.by_kind = defaultdict(list)
         for r in recs:
             self.by_kind[r["kind"]].append(r)
@@ -199,7 +203,7 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--workers", type=int, default=1, help="data processes (each holds the crops)")
-    ap.add_argument("--crops", default=os.path.join(TEXT, "crops_train.pkl"))
+    ap.add_argument("--crops", default=os.path.join(TEXT, "crops_train_clean.pkl"))
     ap.add_argument("--val", default=os.path.join(TEXT, "crops_val.pkl"))
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--resume", action="store_true")

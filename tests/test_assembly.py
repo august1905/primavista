@@ -704,9 +704,49 @@ def test_ledger_notes_counted_on_their_ledger_lines():
         led[a + sh:b + sh] = d0.masks["ledger_line"][a:b]
         led[a:a + sh] = 0
     d = _engrave_with(spec, ledger_line=led)
+    img = d.image.copy()                  # the scan: its ink moves with them
+    for a, b in bands:
+        img[a + sh:b + sh] = d.image[a:b]
+        img[a:a + sh] = 255
+    d.image = img
     for g in d.glyphs:
         if g.cls.startswith("notehead") and any(a <= g.cy < b for a, b in bands):
             g.cy += sh
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
+def test_ledger_notes_on_ledger_lines_wider_apart_than_the_staff_lines():
+    """An edition whose ledger lines run 1.25-1.5 spaces apart (the staff's
+    own lines 1): heads hanging under them, on them and in chords, below
+    the treble staff and above both staves, get their steps by counting
+    the lines in the ink beside the head (the staff's spacing carried on
+    puts a G3 two lines down a whole step or two low). Regression: OLiMPiC
+    dev, B3 and G3 under ledger lines 1.4 spaces apart read as A3 and E3."""
+    for k in (1.25, 1.4, 1.5):
+        spec = _spec({"fifths": 0, "time": (4, 4), "ledger_spacing": k, "measures": [
+            {"voices": [(1, "B3/4 G3/4 A3/4 C4/4"), (2, "C3/1")]},
+            {"voices": [(1, "A5/4 C6/4 B5/4 E6/4"), (2, "E4/4 C4/4 B2/4 F2/4")]},
+            {"voices": [(1, "[G3,B3]/2 [C4,E4]/2"), (2, "C3/1")]},
+            {"voices": [(1, "B3/8 G3/8 A3/8 F3/8 B3/8 D4/8 G3/8 C4/8"), (2, "C3/1")]}]})
+        res, truth, _ = _read(spec)
+        _assert_exact(res, truth)
+
+
+def test_ledger_lines_running_on_a_fifth_of_a_space_past_a_wide_head_box():
+    """The network's head boxes a little wider than the heads (0.15 space
+    each side): the ledger lines then run on only a fifth of a space past
+    the box, and are still counted, the line through a head on it too.
+    Regression: OLiMPiC dev, a C6 on its second line above the staff (the
+    line through the head missed) read as B5 hanging past the first."""
+    spec = _spec({"fifths": 0, "time": (4, 4), "ledger_spacing": 1.4, "measures": [
+        {"voices": [(1, "A5/4 C6/4 B5/4 E6/4"), (2, "E4/4 C4/4 B2/4 F2/4")]},
+        {"voices": [(1, "B3/4 G3/4 A3/4 C4/4"), (2, "C3/1")]}]})
+    d = toy.engrave(spec)
+    pad = 0.15 * d.interline
+    for g in d.glyphs:
+        if g.cls.startswith("notehead"):
+            g.w += 2 * pad
     res, _, _ = assemble.assemble(d)
     _assert_exact(res, d.truth)
 
@@ -1173,6 +1213,26 @@ def test_beams_cut_off_just_below_a_staff_are_still_counted_for():
     assert [n[1] for n in bass] == [F(1, 4)] * 8, bass
 
 
+def test_double_beams_merged_into_one_run_count_two():
+    """Every group a group of 16ths whose two beams the mask merges into one
+    run (beams printed close): the typical run, 1.25 spaces thick, is two
+    beams, not the thickness of one (all read as 8ths, the bars twice too
+    long). Regression: OLiMPiC dev, unmarked sextuplets under merged double
+    beams: the bars overfull and their notes dropped."""
+    import cv2
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, "C5/16 D5/16 E5/16 F5/16 G5/16 F5/16 E5/16 D5/16"),
+                    (2, "C3/16 E3/16 G3/16 E3/16 C3/16 E3/16 G3/16 E3/16")]}] * 2})
+    d0 = toy.engrave(spec)
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(round(0.6 * d0.interline))))
+    bm = d0.masks["beam"]
+    on = (bm > (127 if bm.dtype == np.uint8 else 0.5)).astype(np.uint8)
+    merged = cv2.morphologyEx(on, cv2.MORPH_CLOSE, k).astype(bm.dtype) * bm.max()
+    d = _engrave_with(spec, beam=merged)
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
 def test_beams_sliced_by_the_cut_do_not_set_the_beam_thickness():
     """The band edge slices a bass staff of 16ths through its inner beam:
     each bass stem keeps half a beam. Those thin runs outnumber the treble's
@@ -1275,6 +1335,158 @@ def test_head_on_the_cut_edge_has_lost_its_stem_beyond_it():
     bass = [n for n in _notes(res, 0) if n[3] == 2]
     assert [n[2] for n in bass][0] == 43
     assert [n[1] for n in bass] == [F(1, 4)] * 8, bass
+
+
+def test_a_tuplet_number_read_by_the_text_reader_fixes_its_group():
+    """The network boxes a 14 only as "some tuplet number": unread, the bar
+    cannot be read (fourteen 32nds count no plain or unmarked tuplet); once
+    the text reader reads 14 there, its group is 14 in the time of 8. An
+    unsure reading is not taken."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [{"voices": [
+        (1, "14:8( C5/32 D5/32 E5/32 F5/32 G5/32 A5/32 B5/32 C6/32 D6/32 E6/32 F6/32 G6/32 F6/32 E6/32 ) A5/4"),
+        (2, "C3/2")]}]})
+    d = toy.engrave(spec)
+    g = next(g for g in d.glyphs if g.cls == "tuplet_other")
+    res, _, _ = assemble.assemble(d)
+    assert toy.compare(res, d.truth)[1] == 0
+    res, _, a = assemble.assemble(d, opts={"number_reads": {id(g): (14, 0.5)}})
+    assert toy.compare(res, d.truth)[1] == 0
+    res, _, a = assemble.assemble(d, opts={"number_reads": {id(g): (14, 0.97)}})
+    _assert_exact(res, d.truth)
+    assert {e.tuplet for e in res.measures[0].events if e.kind == "chord" and e.x < g.cx + 5 * a.il} >= {(14, 8)}
+
+
+def test_a_six_boxed_as_a_fingering_is_a_tuplet_number():
+    """No finger is numbered 6: a "fingering" the text reader reads as 6,
+    where a tuplet number goes over a group of six 16ths, is evidence for
+    the group's sextuplet (6 in the time of 4, not two triplets); taken so,
+    it is not written as a fingering."""
+    from primavista import text
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [{"voices": [
+        (1, "6:4( G4/16 B4/16 D5/16 G4/16 B4/16 D5/16 ) A5/4"), (2, "C3/2")]}]})
+    d = toy.engrave(spec)
+    six = next(g for g in d.glyphs if g.cls == "tuplet_6")
+    six.cls, six.score = "fingering", 0.6
+    res, _, a = assemble.assemble(d, opts={"number_reads": {id(six): (6, 0.95)}})
+    _assert_exact(res, d.truth)
+    tups = [e.tuplet for e in res.measures[0].events if e.kind == "chord" and e.tuplet]
+    assert tups and set(tups) == {(6, 4)}
+    assert id(six) in a.tuplet_digit_ids
+    items = text.attach(a, res, items=None, model=None) if text.model_path() else []
+    assert not [it for it in items if it.kind == "fingering"]
+    # read as a 4 (a finger), it stays a fingering and no number of the group
+    res, _, a = assemble.assemble(d, opts={"number_reads": {id(six): (4, 0.95)}})
+    assert id(six) not in a.tuplet_digit_ids
+
+
+def test_two_readings_of_a_tuplet_number_go_to_the_bar_arithmetic():
+    """The network calls a printed 6 a "5" and the text reader reads a 6:
+    both readings go to the solver, the surer one free and the other at a
+    cost, and the bar's arithmetic takes the sextuplet whichever was surer.
+    The disagreement does not make ignoring the number dearer."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [{"voices": [
+        (1, "6:4( G4/16 B4/16 D5/16 G4/16 B4/16 D5/16 ) A5/4"), (2, "C3/2")]}]})
+    d = toy.engrave(spec)
+    six = next(g for g in d.glyphs if g.cls == "tuplet_6")
+    six.cls = "tuplet_5"
+
+    def tups(res):
+        return {e.tuplet for e in res.measures[0].events if e.kind == "chord" and e.tuplet}
+    for score, alt in ((0.5, 5), (0.995, 6)):   # the reader (0.99) surer, then the network
+        six.score = score
+        res, _, a = assemble.assemble(d, opts={"number_reads": {id(six): (6, 0.99)}})
+        _assert_exact(res, d.truth)
+        assert tups(res) == {(6, 4)}
+        assert id(six) not in a.tuplet_read and a.tuplet_alt[id(six)] == alt
+
+
+def test_a_misread_tuplet_number_the_network_named_right_stays_a_triplet():
+    """A printed 3 the network names right (0.79) and the text reader
+    misreads as a 7 (0.89, a worn scan): the bar's arithmetic keeps the
+    triplet. Regression: a bench line read the reader's number over the
+    network's class."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [{"voices": [
+        (1, "3( C5/8 D5/8 E5/8 ) A5/4"), (2, "C3/2")]}]})
+    d = toy.engrave(spec)
+    three = next(g for g in d.glyphs if g.cls == "tuplet_3")
+    three.score = 0.79
+    res, _, a = assemble.assemble(d, opts={"number_reads": {id(three): (7, 0.89)}})
+    _assert_exact(res, d.truth)
+    assert a.tuplet_alt[id(three)] == 7     # the 7 is the costly one of the two
+
+
+def test_an_unsure_number_left_out_is_still_weak_evidence_for_its_group():
+    """A 3 the network was unsure of and the text reader read, but not
+    surely enough to count as a printed number, still counts as weak
+    evidence (utup_weak) for reading the beam group under it as a triplet;
+    a reading that cannot count the group (a 2) does not."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [{"voices": [
+        (1, "3( C5/8 D5/8 E5/8 ) A5/4"), (2, "C3/2")]}]})
+    d = toy.engrave(spec)
+    three = next(g for g in d.glyphs if g.cls == "tuplet_3")
+    d.glyphs = [g for g in d.glyphs if g is not three]
+    three.score = 0.2
+    d.weak = [three]
+
+    def feats(reads):
+        res, _, a = assemble.assemble(d, opts={"number_reads": reads})
+        groups = res.measures[0].solver_input[1]
+        return res, [set(dict(o.feat)) for opts in groups.values() for o in opts if o.tuplet == (3, 2)]
+    res, f = feats({id(three): (3, 0.85)})
+    _assert_exact(res, d.truth)
+    assert f and all("utup_weak" in x for x in f)
+    assert not any("utup_weak" in x for x in feats({id(three): (2, 0.85)})[1])
+    assert not any("utup_weak" in x for x in feats({})[1])
+
+
+def test_a_fingering_box_taken_as_a_triplet_number_is_not_written_as_a_fingering():
+    """A printed 3 the network boxed as a fingering, over a beam group the
+    bar's arithmetic reads as a triplet: it is the group's number, so it is
+    not also written as a fingering."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [{"voices": [
+        (1, "3( C5/8 D5/8 E5/8 ) A5/4"), (2, "C3/2")]}]})
+    d = toy.engrave(spec)
+    three = next(g for g in d.glyphs if g.cls == "tuplet_3")
+    three.cls, three.score = "fingering", 0.6
+    res, _, a = assemble.assemble(d, opts={"number_reads": {id(three): (3, 0.95)}})
+    _assert_exact(res, d.truth)
+    assert id(three) in a.tuplet_digit_ids
+
+
+def test_a_tuplet_number_the_network_was_unsure_of_counts_once_read():
+    """A sextuplet's 6 scored under the network's threshold (kept apart in
+    Detections.weak): read surely as 6 by the text reader, the group is six
+    in the time of four; unread, read unsurely, read as another number, or
+    under another symbol's box, it does not count as a printed number."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [{"voices": [
+        (1, "6:4( G4/16 B4/16 D5/16 G4/16 B4/16 D5/16 ) A5/4"), (2, "C3/2")]}]})
+    d = toy.engrave(spec)
+    six = next(g for g in d.glyphs if g.cls == "tuplet_6")
+    d.glyphs = [g for g in d.glyphs if g is not six]
+    six.score = 0.2
+    d.weak = [six]
+
+    def tups(reads, extra=()):
+        d.glyphs += list(extra)
+        try:
+            res, _, a = assemble.assemble(d, opts={"number_reads": reads})
+        finally:
+            for g in extra:
+                d.glyphs.remove(g)
+        return res, {e.tuplet for e in res.measures[0].events if e.kind == "chord" and e.tuplet}, a
+    res, t, a = tups({id(six): (6, 0.97)})
+    _assert_exact(res, d.truth)
+    assert t == {(6, 4)} and id(six) in a._weak_used
+    # (the bar's arithmetic alone still makes the group an unmarked tuplet,
+    # written 6:4 as six equal values are: the number is not what counts it)
+    for reads in ({}, {id(six): (6, 0.6)}, {id(six): (5, 0.97)}):
+        assert id(six) not in tups(reads)[2]._weak_used, reads
+    from primavista import detections as _d
+    rest = _d.Glyph("rest_8th", six.cx, six.cy, six.w, six.h, 0.9)
+    d.glyphs.append(rest)
+    _, _, a = assemble.assemble(d, opts={"number_reads": {id(six): (6, 0.97)}})
+    d.glyphs.remove(rest)
+    assert id(six) not in a._weak_used and id(six) not in a.tuplet_read   # at most weak evidence
 
 
 def test_a_kneed_beam_across_the_staves_is_one_group():
@@ -1457,6 +1669,38 @@ def test_stems_seen_in_part_reach_the_heads_they_stop_short_of():
     res, _, a = assemble.assemble(d)
     _assert_exact(res, d.truth)
     assert all(h.stems for h in a.heads if h.kind == "black")
+
+
+def test_a_head_whose_stem_is_missed_under_a_beam_keeps_its_beams():
+    """A black head with no stem under a beamed group, the group's beam
+    running over its stem's column (its stem too thin for the net on a light
+    scan): it is one of the group's notes, its beams counted on the stem it
+    gets -- in the middle of the group or at its end, alone or a chord.
+    Regression: OLiMPiC dev, unmarked triplet 8ths with stems missed, read
+    as quarters: no triplet offered, the bars overfull."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, "3n( C5/8+up E5/8+up G5/8+up ) 3n( A5/8+up F5/8+up [D5,F5]/8+up )"),
+                    (2, "C3/8 D3/16 E3/16 G3/4")]}] * 2})
+    d0 = toy.engrave(spec)
+    il = d0.interline
+    stem = d0.masks["stem"].copy()
+    top = [g for g in d0.glyphs if g.cls == "notehead_black" and g.cy < stem.shape[0] / 2]
+    cols = sorted({round(g.cx) for g in top})
+    gone = []
+    # one stem of a group missed: a middle note, the chord at a group's end;
+    # a group's first, another's last
+    for b, k in ((0, 1), (0, 5), (1, 3), (1, 2)):
+        x = cols[b * 6 + k]
+        ys = [g.cy for g in top if round(g.cx) == x]
+        stem[int(min(ys) - 4.5 * il):int(max(ys) - 0.3 * il), int(x - 1.2 * il):int(x + 1.2 * il)] = 0
+        gone.append(x)
+    d = _engrave_with(spec, stem=stem)
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    for x in gone:
+        e = next(e for m in res.measures for e in m.events if e.kind == "chord" and abs(e.x - x) < 0.5 * il
+                 and e.staff == 1)
+        assert e.stem == "up" and e.beam_group is not None
 
 
 def test_a_chord_stem_runs_on_across_an_octave_only_where_ink_shows_it():
