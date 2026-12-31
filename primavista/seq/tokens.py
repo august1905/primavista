@@ -330,9 +330,35 @@ def is_valid(tokens):
 
 def edit_distance(a, b):
     """Levenshtein distance between two token lists (substitution, insertion,
-    deletion all cost 1): the numerator of the symbol error rate."""
-    if len(a) < len(b):
-        a, b = b, a
+    deletion all cost 1): the numerator of the symbol error rate. Bit-parallel
+    (Myers 1999, Hyyrö 2003): one pass over `a` with `len(b)`-bit integers."""
+    if not a or not b:
+        return len(a) + len(b)
+    m = len(b)
+    full, top = (1 << m) - 1, 1 << (m - 1)
+    peq = {}
+    for i, y in enumerate(b):
+        peq[y] = peq.get(y, 0) | (1 << i)
+    pv, mv, score = full, 0, m
+    for x in a:
+        eq = peq.get(x, 0)
+        xv = eq | mv
+        xh = (((eq & pv) + pv) ^ pv) | eq
+        ph = (mv | ~(xh | pv)) & full
+        mh = pv & xh
+        if ph & top:
+            score += 1
+        elif mh & top:
+            score -= 1
+        ph = ((ph << 1) | 1) & full
+        mh = (mh << 1) & full
+        pv = (mh | ~(xv | ph)) & full
+        mv = ph & xv
+    return score
+
+
+def _edit_distance_dp(a, b):
+    """The plain dynamic programme (reference for tests)."""
     prev = list(range(len(b) + 1))
     for i, x in enumerate(a, 1):
         cur = [i]

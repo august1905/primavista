@@ -52,6 +52,9 @@ RUN="python"
 $RUN train/seq_train.py --run "$SEQ/runs/timing" --config "$CONFIG" --train "$TRAIN" \
   --val "$SEQ/shards/val" --steps 300 --batch "$BATCH" --warmup 100 --workers 6 \
   --eval-every 1000000 --save-every 1000000 --val-n 16
+# training scores holding >= 25 % of a benchmark system's rare fingerprints are left out
+# (train/seq_contam.py; renderings skip them too)
 $RUN train/seq_train.py --run "$SEQ/runs/$CONFIG" --config "$CONFIG" --train "$TRAIN" \
+  --exclude-extra "$SEQ/contam/exclude_systems.jsonl" \
   --val "$SEQ/shards/val" --steps "$STEPS" --batch "$BATCH" --lr 5e-4 --warmup 3000 \
   --workers 6 --eval-every 5000 --save-every 1000 --val-n 400 --keep-every 10000

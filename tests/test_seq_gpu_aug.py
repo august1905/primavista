@@ -40,7 +40,7 @@ def test_jpeg_matches_opencv():
         assert np.abs(ours - ref).mean() < 0.15 * np.abs(ref - x).mean() + 0.05
 
 
-@pytest.mark.parametrize("kind", ["clean", "scan", "video", "camera"])
+@pytest.mark.parametrize("kind", sorted(G.KIND_P))
 def test_kinds_give_model_input(kind):
     cfg = CONFIGS["tiny"]
     aug = G.GpuAug(cfg, "cpu", seed=3)
@@ -104,3 +104,54 @@ def test_training_stops_cleanly_over_its_memory_limit(tmp_path, monkeypatch):
     argv[argv.index("--save-every") + 1] = "1"
     S.main()
     assert torch.load(run / "last.pt", weights_only=False)["step"] == 5
+
+
+def test_page_step_whitens_like_the_page_pipeline():
+    """The device copy of pages.flatten_light + whiten: a grey photo with a light
+    falloff comes out with white paper and black ink, as the page step makes it."""
+    from primavista import pages
+    rng = np.random.default_rng(0)
+    clean = _crop()
+    h, w = clean.shape
+    light = np.linspace(1.0, 0.6, w)[None, :]
+    photo = (clean.astype(np.float32) / 255.0 * 150 + 60) * light + rng.normal(0, 2, (h, w))
+    photo = np.clip(photo, 0, 255).astype(np.uint8)
+    ref = pages.whiten(pages.flatten_light(photo)).astype(np.float32)
+    aug = G.GpuAug(CONFIGS["tiny"], "cpu")
+    ours = aug.page_step(torch.from_numpy(photo.astype(np.float32))).numpy()
+    paper, ink = clean > 128, clean < 128
+    assert np.median(ours[paper]) > 245 and np.median(ours[ink]) < 40
+    assert np.abs(ours - ref).mean() < 6.0
+
+
+def test_correlate_matches_conv2d():
+    """The degradations' blur and motion kernels without cuDNN (whose plan
+    cache grows with every new crop shape) give conv2d's result."""
+    import torch.nn.functional as F
+    g = torch.Generator().manual_seed(0)
+    y = torch.rand(1, 1, 23, 41, generator=g)
+    k2 = np.random.default_rng(1).random((5, 7)).astype(np.float32)
+    k2[k2 < 0.5] = 0.0                                     # sparse, like a motion line
+    for k in (k2, np.full((1, 9), 1 / 9, np.float32), np.full((9, 1), 1 / 9, np.float32)):
+        want = F.conv2d(y, torch.from_numpy(k)[None, None])
+        assert torch.allclose(G.correlate(y, k), want, atol=1e-5)
+
+
+def test_batches_come_in_few_shapes():
+    """Batch widths are multiples of WIDTH_STEP and token lengths multiples of
+    TOKEN_STEP (never past max_len + 2): a few dozen tensor shapes in all."""
+    cfg = CONFIGS["tiny"]
+    aug = G.GpuAug(cfg, "cpu", seed=0, kind_p={"clean": 1.0})
+    widths = set()
+    for w in (300, 410, 777, 1000, 1290):
+        crops = [_crop(h=600, w=w, seed=1), _crop(h=600, w=200, seed=2)]
+        u8, sizes, tok = G.collate_raw([(c, [1, 5, 2]) for c in crops])
+        img, mask = aug(u8, [tuple(x) for x in sizes.tolist()])
+        assert img.shape[-1] % G.WIDTH_STEP == 0 and mask.shape[-1] * 16 == img.shape[-1]
+        assert not mask[0, :, 0].all() and mask[1, :, -1].all()     # content kept, padding masked
+        widths.add(img.shape[-1])
+    assert len(widths) <= 5
+    tok = torch.ones(2, 21, dtype=torch.long)
+    assert G.bucket_tokens(tok, 1024).shape[1] == 32
+    assert G.bucket_tokens(tok, 20).shape[1] == 22          # max_len + 2 caps it
+    assert G.bucket_tokens(torch.ones(2, 26, dtype=torch.long), 20).shape[1] == 26   # never shorter

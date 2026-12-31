@@ -27,7 +27,9 @@ Both runs must have read the set with train/real_bench.py (the seq run with
 
 SER = sum of edits / sum of gold tokens over the set (as the LMX scorer).
 The fused MusicXML goes to <out>/<set>/pred, so real_bench.py can score it
-with the official tools: real_bench.py --run <fused run> --no-read.
+with the official tools: real_bench.py --run <fused run> --no-read. A test
+set is fused with the rule fitted on all of olimpic_dev (--rule-from its
+fusion_olimpic_dev.json); its truth is then used only to report.
 """
 import argparse
 import io
@@ -49,13 +51,21 @@ from primavista.seq import tokens as T  # noqa: E402
 from primavista.seq.lmx import Linearizer  # noqa: E402
 
 
-def linearize_prediction(path):
-    """A reader's MusicXML -> LMX tokens, as train/realbench_lmx.py does."""
+def linearize_prediction(path, hidden_times=False):
+    """A reader's MusicXML -> LMX tokens, as train/realbench_lmx.py does: a time
+    signature written print-object="no" (the detector's meter where the page
+    shows none) is dropped, as the truth has only printed ones; hidden_times=True
+    keeps it (the meter in force, for bar arithmetic)."""
     if not os.path.isfile(path):
         return []
     try:
         with open(path, encoding="utf-8") as f:
             root = conv.normalize(ET.fromstring(f.read()))
+        if not hidden_times:
+            for at in root.iter("attributes"):
+                for t in at.findall("time"):
+                    if t.get("print-object") == "no":
+                        at.remove(t)
         part = root.find("part")
         if part is None:
             return []
@@ -129,11 +139,17 @@ def align(A, B, cost):
 
 
 # ------------------------------------------------------------------ per item
-def item_candidates(gold, det, seq, model_scores=None):
+def item_candidates(gold, det, seq, model_scores=None, det_meter_tokens=None):
     """Bars and features of one system. model_scores(list of token lists) ->
-    list of total log-probs (optional)."""
+    list of total log-probs (optional). det_meter_tokens: the detector's reading
+    with its hidden time signatures, whose meter in force then times both
+    readings' bars where no time signature is printed."""
     G, Dt, S = T.split_measures(gold), T.split_measures(det), T.split_measures(seq)
     mG, mD, mS = meters(G), meters(Dt), meters(S)
+    if det_meter_tokens is not None:
+        Dm = T.split_measures(det_meter_tokens)
+        if len(Dm) == len(Dt):
+            mD = meters(Dm)
     nG = [note_keys(b, m) for b, m in zip(G, mG)]
     nD = [note_keys(b, m) for b, m in zip(Dt, mD)]
     nS = [note_keys(b, m) for b, m in zip(S, mS)]
@@ -152,7 +168,7 @@ def item_candidates(gold, det, seq, model_scores=None):
         lp0, lps = res[0], res[1:]
     rows = []
     for k, (i, j) in enumerate(swaps):
-        tS, tD = T.measure_timing(S[i], mS[i - 1] if i else None), T.measure_timing(Dt[j], mD[j - 1] if j else None)
+        tS, tD = T.measure_timing(S[i], mS[i] or mD[j]), T.measure_timing(Dt[j], mD[j])
         f = {"seq_adds": float(tS["adds_up"]), "det_adds": float(tD["adds_up"]),
              "agree": agreement(nS[i], nD[j]),
              "len_ratio": len(Dt[j]) / max(1, len(S[i])),
@@ -162,9 +178,26 @@ def item_candidates(gold, det, seq, model_scores=None):
         label = None
         if g is not None:
             eS, eD = T.edit_distance(S[i], G[g]), T.edit_distance(Dt[j], G[g])
-            label = {"eS": eS, "eD": eD}
+            label = {"eS": eS, "eD": eD, "g": g}
         rows.append({"k": k, "i": i, "j": j, "f": f, "label": label})
-    return {"S": S, "D": Dt, "rows": rows, "S_pre": pre(seq), "D_pre": pre(det)}
+    return {"S": S, "D": Dt, "G": G, "rows": rows, "S_pre": pre(seq), "D_pre": pre(det), "lp0": lp0}
+
+
+def dump_rows(path, items, cands):
+    """One line per bar where the two readings differ (the choices a bar selector makes):
+    system id and piece, bar indices (i in the sequence reading, j in the detector's, g in
+    the truth's, aligned), the features above (dlp, dlp_total: the sequence model's
+    log-probability change when the detector's bar is swapped in, per token and in all;
+    0 without --model), the label (edit distance of each bar to the aligned truth bar),
+    the three bars' tokens and the system log-probability of the sequence reading."""
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        for it, c in zip(items, cands):
+            for r in c["rows"]:
+                lab = r["label"]
+                f.write(json.dumps({"id": it["id"], "piece": it["id"].split("_")[0], "i": r["i"], "j": r["j"],
+                                    "f": r["f"], "label": lab, "lp0": c["lp0"],
+                                    "seq_bar": " ".join(c["S"][r["i"]]), "det_bar": " ".join(c["D"][r["j"]]),
+                                    "gold_bar": " ".join(c["G"][lab["g"]]) if lab else None}) + "\n")
 
 
 def fuse(c, choose, base="seq"):
@@ -222,7 +255,14 @@ def fit_logistic(X, y, l2=1.0, iters=500, lr=0.5):
         g = p - y
         w -= lr * (Z.T @ g / len(y) + l2 * w / len(y))
         b -= lr * g.mean()
-    return lambda x: 1 / (1 + np.exp(-(((np.asarray(x) - mu) / sd) @ w + b))), (w / sd).tolist()
+    params = {"feats": FEATS, "mu": mu.tolist(), "sd": sd.tolist(), "w": w.tolist(), "b": float(b)}
+    return rule_prob(params), (w / sd).tolist(), params
+
+
+def rule_prob(params):
+    """A fitted logistic rule (fit_logistic's params) -> probability function."""
+    mu, sd, w = (np.asarray(params[k]) for k in ("mu", "sd", "w"))
+    return lambda x: 1 / (1 + np.exp(-(((np.asarray(x) - mu) / sd) @ w + params["b"])))
 
 
 def main():
@@ -236,6 +276,14 @@ def main():
     ap.add_argument("--folds", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--choose", choices=["fitted", "swap"], default="fitted",
+                    help="what is written: the fitted rule (cross-validated here, or --rule-from), or "
+                         "'swap': the detector's bar where only it adds up (no parameters)")
+    ap.add_argument("--measure-only", action="store_true",
+                    help="a test set: write the swap reading and report only it and the detector")
+    ap.add_argument("--rows", help="write the per-bar choices with their features and labels here (jsonl)")
+    ap.add_argument("--rule-from", help="fusion_<set>.json of another set (olimpic_dev): apply its rule, "
+                                        "fitted on all of that set, instead of fitting one here (a test set)")
     a = ap.parse_args()
     import real_bench as RB
     items = RB.load_items(os.path.abspath(a.data), a.set, 0, 0)
@@ -262,6 +310,7 @@ def main():
         with open(it["lmx"], encoding="utf-8") as f:
             gold = f.read().split()
         det = linearize_prediction(os.path.join(det_pred, it["id"] + ".musicxml"))
+        det_m = linearize_prediction(os.path.join(det_pred, it["id"] + ".musicxml"), hidden_times=True)
         with open(os.path.join(seq_pred, it["id"] + ".tokens.json"), encoding="utf-8") as f:
             hyps = json.load(f)[0]
         seq = hyps[0]["tokens"].split() if hyps else []
@@ -280,7 +329,7 @@ def main():
                     return [lp for lp, _ in model.score(img, ids, mask)]
             except Exception:  # noqa: BLE001 - no crop: no rescoring for this item
                 scorer = None
-        cands.append(item_candidates(gold, det, seq, scorer))
+        cands.append(item_candidates(gold, det, seq, scorer, det_m))
         golds.append(gold)
         dets.append(det)
         seqs.append(seq)
@@ -290,13 +339,25 @@ def main():
     def ser(preds):
         return 100.0 * sum(T.edit_distance(p, g) for p, g in zip(preds, golds)) / max(1, sum(map(len, golds)))
 
+    if a.rows:
+        dump_rows(a.rows, items, cands)
+
+    if a.measure_only:                    # a test set: the chosen reading and the detector, nothing else
+        fused = [dets[i] if runaway(seqs[i], cap) else fuse(c, lambda r: r["f"]["det_adds"] > r["f"]["seq_adds"])
+                 for i, c in enumerate(cands)]
+        res = {"items": len(items), "gold_tokens": sum(map(len, golds)), "detector": ser(dets),
+               "fused_swap": ser(fused), "written": "swap where only the detector's bar adds up (measure only)"}
+        write_fused(a, items, fused, res)
+        return
     res = {"items": len(items), "gold_tokens": sum(map(len, golds)),
            "detector": ser(dets), "seq": ser(seqs), "seq_nbest_arith": ser(seq_arith),
            "arith_bad_bars": {"gold": sum(map(arith_violations, golds)), "detector": sum(map(arith_violations, dets)),
                               "seq": sum(map(arith_violations, seqs))},
            "system_oracle": 100.0 * sum(min(T.edit_distance(d, g), T.edit_distance(s, g))
                                         for d, s, g in zip(dets, seqs, golds)) / max(1, sum(map(len, golds)))}
-    res["swap_if_only_det_adds_up"] = ser([fuse(c, lambda r: r["f"]["det_adds"] > r["f"]["seq_adds"]) for c in cands])
+    swapped = [dets[i] if runaway(seqs[i], cap) else fuse(c, lambda r: r["f"]["det_adds"] > r["f"]["seq_adds"])
+               for i, c in enumerate(cands)]
+    res["swap_if_only_det_adds_up"] = ser(swapped)
     G = max(1, sum(map(len, golds)))
     res["bar_oracle"] = 100.0 * sum(greedy_oracle(c, g) for c, g in zip(cands, golds)) / G
     # logistic rule, folds grouped by piece
@@ -318,7 +379,7 @@ def main():
                     y.append(float(r["label"]["eD"] < r["label"]["eS"]))
         prob = None                       # too few labelled bars: keep the base reading
         if len(set(y)) == 2:
-            prob, w = fit_logistic(np.array(X), np.array(y))
+            prob, w, _ = fit_logistic(np.array(X), np.array(y))
             weights.append(dict(zip(FEATS, w)))
         for i, (c, p) in enumerate(zip(cands, piece)):
             if fold_of[p] != k:
@@ -331,6 +392,12 @@ def main():
                 ch = (lambda r: float(prob([r["f"][q] for q in FEATS])) > 0.5)
                 fused[i] = fuse(c, ch)
                 fused_det[i] = fuse(c, ch, base="det")
+    # the rule fitted on every labelled bar of this set, for --rule-from on another set
+    X = [[r["f"][q] for q in FEATS] for c in cands for r in c["rows"]
+         if r["label"] is not None and r["label"]["eD"] != r["label"]["eS"]]
+    y = [float(r["label"]["eD"] < r["label"]["eS"]) for c in cands for r in c["rows"]
+         if r["label"] is not None and r["label"]["eD"] != r["label"]["eS"]]
+    rule_all = fit_logistic(np.array(X), np.array(y))[2] if len(set(y)) == 2 else None
     res["fused_logistic_cv"] = ser(fused)
     res["fused_logistic_cv_det_base"] = ser(fused_det)
     res["bar_oracle_det_base"] = 100.0 * sum(greedy_oracle(c, g, "det") for c, g in zip(cands, golds)) / G
@@ -338,9 +405,25 @@ def main():
     res["written"] = "seq base"
     if res["fused_logistic_cv_det_base"] < res["fused_logistic_cv"]:
         fused, res["written"] = fused_det, "det base"
+    if rule_all is not None:
+        res["rule"] = dict(rule_all, base=res["written"].split()[0])
+    if a.rule_from:                       # a rule chosen and fitted on another set: no choice made here
+        with open(a.rule_from, encoding="utf-8") as f:
+            rule = json.load(f)["rule"]
+        prob = rule_prob(rule)
+        ch = (lambda r: float(prob([r["f"][q] for q in rule["feats"]])) > 0.5)
+        fused = [dets[i] if runaway(seqs[i], cap) else fuse(c, ch, base=rule["base"]) for i, c in enumerate(cands)]
+        res["fused_rule_from"] = ser(fused)
+        res["written"] = f"rule from {os.path.basename(a.rule_from)} ({rule['base']} base)"
     res["weights"] = weights
     res["swap_rows"] = sum(len(c["rows"]) for c in cands)
     res["rescored"] = bool(a.model)
+    if a.choose == "swap":
+        fused, res["written"] = swapped, "swap where only the detector's bar adds up"
+    write_fused(a, items, fused, res)
+
+
+def write_fused(a, items, fused, res):
     os.makedirs(os.path.join(a.out, a.set, "pred"), exist_ok=True)
     for it, toks in zip(items, fused):
         with open(os.path.join(a.out, a.set, "pred", it["id"] + ".musicxml"), "w", encoding="utf-8") as f:

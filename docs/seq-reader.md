@@ -132,15 +132,39 @@ Sources (read-only; the licence id is stored with every sample):
 
 - **Held out, never drawn**: every OLiMPiC dev/test score and the Lieder evaluation
   pool, by MuseScore id, plus PDMX copies matched by composer and title (240 dropped).
+  Since 29 Dec `train/seq_exclude.py` applies the detector data's benchmark exclusions
+  too (`train/contam.py`): PDMX ids the pool excludes, GrandStaff composers, Lieder
+  evaluation titles, the pool's genre rule, and content fingerprints shared with any
+  benchmark piece. 884 scores are listed; training and validation skip every sample
+  of them, including those already in shards (a test checks this).
   The train/val split is by piece (2 % val), the same for both engravings of a piece.
-  GrandStaff and Polish pieces may exist in PDMX under other uploads; their numbers
-  carry that caveat until a melody-level deduplication is added.
+- **System-level hygiene (31 Dec, `train/seq_contam.py`)**: every training score is
+  compared with every benchmark *system or page* (OLiMPiC dev/test systems, GrandStaff
+  test systems, which are Camera-GrandStaff's music, and the Lieder, string-quartet and
+  Polish pages) with the same rare melodic fingerprints. A score holding >= 25 % (and
+  >= 4) of a unit's rare fingerprints is excluded *before use* from every run started
+  after the list was written (`seq/contam/exclude_systems.jsonl`; seq_train.py
+  `--exclude-extra`, renderings via `excluded_all`; the list is also recorded in the
+  benchmark folder next to the detector data's `contaminated_items.txt`). The pilot and
+  pilot_scratch were trained before it; their test numbers are reported on the
+  systems with no such match too (section 7). The big run uses the list.
 - **Normalisation**: layout hints and breaks removed, voices numbered and chords ordered
   as MuseScore writes them, explicit key (the benchmark's normalisation), so the targets
   have the gold's conventions.
-- **Degradations are applied while training** (clean 15 %, scan 40 %, video 20 %,
-  camera 25 %, geometric jitter, margin text that is not in the target in 35 %), so a
-  shard is reused under many looks. On a GPU they run on the GPU (section 5).
+- **Degradations are applied while training**, so a shard is reused under many looks;
+  on a GPU they run on the GPU (section 5). Since 29 Dec their ranges are set by the
+  real benchmarks' measured statistics (`train/domain_stats.py`, p10-p90 after the
+  reader's page step) rather than by a list of effects: clean 7 %; **binary** 20 %
+  (OLiMPiC's scans are pure black and white: drawn small, 14-42 px per space, and
+  thresholded at that size); **scan** 25 % (8.5-30 px per space, the page step's
+  flattening and whitening as the reader applies them, page curl, ink and toner
+  effects: low ink, bleed-through, roller marks, specks); video 13 %; **camera** 35 %
+  (7-17 px per space as Camera-GrandStaff and phone pages are, uneven light and shadow,
+  bow up to 0.5 spaces and tilt as the page looks after our dewarp, mild perspective,
+  defocus varying across the frame, motion blur, sensor noise with denoise and
+  sharpening, and a low-quality branch with JPEG q15-45 twice: real camera lines are
+  6.5-9.5 px thick at 20 px per space with soft edges and blocky JPEG). Margin text that
+  is not in the target is added to 35 %.
 - **Shards**: uncompressed tar of `<key>.png` + `<key>.json` (WebDataset layout, 1,000
   systems per shard, ~38 KB per system), resumable, with `samples.jsonl` (id, source,
   licence, length) beside them. 1M systems = ~38 GB.
@@ -161,6 +185,17 @@ Sources (read-only; the licence id is stored with every sample):
   score 1 + 4 x (its tuplet notes per bar / OLiMPiC's 2.1) times, which lifts tuplets
   ~3.5x while keeping ~60 % of the pieces' diversity. Tuplets stay ~4x rarer than in
   the benchmark: the real cure is Lieder-like sources (below).
+- **Unmarked tuplets** (found on the pilot, 31 Dec): the scans print the 3 over a
+  triplet only on the first groups of a passage, yet the truth writes `3in2` on every
+  note. The pilot reads such notes right but as plain eighths in overfull bars: 13.6k
+  of its 53.7k errors on olimpic_dev (3.6 SER). The big run's Verovio renderer hides
+  the number and bracket (`<tuplet show-number="none" bracket="no">`, tokens
+  unchanged) on most groups after the first two of a passage, and on all of them in a
+  fifth of the scores with tuplets, so the model learns to infer them from beaming,
+  the other voices and the meter. Until then a bar-arithmetic rule after reading
+  (`primavista/seq/tuplets.py`) recovers part: 14.21 -> 13.29 on olimpic_dev. A system
+  with no time signature whose every bar holds plain threes stays ambiguous (6/8 or
+  2/4 in triplets): only context from earlier systems settles it (page reading).
 
 Next sources, by value (each needs the owner's decision, section 6):
 
@@ -227,6 +262,56 @@ must survive the job, not only the model); `--keep-every` keeps periodic EMA wei
 the checkpoint can be chosen on real scans. Several GPUs: `torchrun --nproc_per_node N`
 (data-parallel, each GPU and loader worker reads its own shards; tested with two CPU
 processes).
+
+**ImageNet start** (`--pretrained`): the `*_ct` configs use ConvNeXt-tiny's first three
+stages (96-192-384 channels, 3-3-9 blocks), so torchvision's ImageNet-1k weights load
+into them; the RGB stem is folded to one grey channel with ImageNet's normalisation
+(a test checks the trunk reproduces torchvision's features). homr starts from the same
+weights. torchvision's code is BSD-3; the weights carry no licence of their own and are
+trained on ImageNet-1k, whose terms of access allow non-commercial research use:
+shipping weights derived from them is a decision for the owner (models trained from
+scratch avoid the question).
+
+**GPU memory is planned, not found by trial.** When a run starts it measures the peak of
+one training step at the widest input it can be given (3300 px at the model's scale and
+the largest zoom, `max_len` tokens) at micro-batches 2 and 4, with and without
+activation checkpointing (every ConvNeXt block, encoder and decoder layer recomputed in
+the backward pass), adds the AdamW moments, and picks the largest micro-batch whose
+extrapolated peak times 1.4 fits in 75% of the card (at most the card less 2 GB); the
+batch is then taken in that many pieces (same token-weighted loss). Recomputation costs
+more than small micro-batches, so checkpointing is used only when nothing fits at 2
+without it. On the laptop's 8 GB: pilot_ct (24M) runs micro-batches of 4 (20.1 systems/s;
+16.0 checkpointed at 16), base_ct (59M) of 2 (13.0; 10.7 checkpointed at 8). The next
+batch's degradations run on a side CUDA stream while the current one trains, and the
+encoder's feature maps are channels-last (together +9%). PyTorch's allocator is capped
+1.5 GB below the card (the CUDA context, cuDNN and cuBLAS hold ~1.2 GB outside it): on
+Windows the driver otherwise spills allocations past the card into system RAM. A step
+that still runs out of memory is redone in more pieces, the backstop.
+
+**RAM.** Two costs nobody budgets for, measured on the laptop:
+(1) On Windows the display driver charges every byte a process holds on the GPU to its
+private bytes as well (1 GB on the GPU = 1 GB more private bytes, same working set), so
+the RAM guard counts private bytes less the GPU's share. (2) cuDNN keeps an execution
+plan per tensor shape in host RAM (PyTorch caches up to 10,000 of about 1 MB each). With
+the degradations working on each crop at its own size and batches as wide as their
+widest system, every step brought new shapes: +37 MB of RAM per step and half the
+speed spent building plans. Now the degradations' blur and motion kernels are summed
+shifted copies (no cuDNN), batch widths are rounded up to 128 px and token lengths to
+16 (a few dozen shapes), and the plan cache is bounded at 1,000: pilot_ct's process
+stays at ~2 GB of RAM and a step takes half the time. The guard (`--max-gb`, default 7)
+checks the job's RAM (data-loader workers included) every 10 steps, logs it every 50,
+and saves and stops above the limit; a watchdog thread kills the job within seconds 15%
+above it, wherever it is (loading, a step slowed by paging).
+
+**GPU work stays out of the CPU job queue.** The shared queue caps each job's committed
+memory at 6 GB. By the same driver accounting, a CUDA process's GPU memory counts against
+that cap. The pilot's first gated reading (2 CUDA workers) failed on 967 of 1,438 systems
+with allocation errors, and while it waited for slots the GPU stood idle. So the ladder
+runs readings and the fusion itself, in a second thread, while the next run trains. Each
+reading waits for 2.2 GB of free GPU memory and 3 GB of available RAM. A run that starts
+beside a reading plans with a 2.2 GB smaller budget (3.8 GB on 8 GB). When the reading
+ends, the ladder drops a `REPLAN` file in the run's folder; the trainer saves and exits with
+code 5, and is rerun at once with the whole budget. Only CPU work (scoring) is queued.
 
 **Degradations on the GPU** (`train/seq_gpu_aug.py`, `--aug auto`). On the CPU they cost
 ~0.3 core-seconds per system at 20 px per space: the laptop GPU would need ~15 cores to
@@ -324,43 +409,94 @@ estimates from the anchors: no model of ours is trained yet (section 7).
    uploads (held out by composer and title only); a melody-level deduplication should
    come before a published number.
 
-## 7. Pilot status (28 Dec 2026)
+## 7. Pilot results (31 Dec 2026)
+
+`pilot_ct` (24M parameters, ImageNet ConvNeXt-tiny start), 8,000 steps x 32 = 256k
+samples from 156,824 distinct licence-clean rendered systems (23,504 scores), ~3
+GPU-hours on the laptop's RTX 4070. Read with beam 4, systems alone:
+
+| olimpic_dev, all 1,438 scanned systems | LMX SER |
+|---|---|
+| detector r3 + solver (the shipped reader), same systems | 18.01 (CI 16.2-20.3) |
+| sequence pilot | **14.21** (CI 12.1-16.4) |
+| sequence pilot + tuplet rule (`primavista/seq/tuplets.py`) | **13.29** |
+| fused: pilot + rule, the detector's bar where only it adds up (`seq_fuse.py --choose swap`) | **12.25** |
+| fused: logistic rule, cross-validated by piece, pilot rescoring, pilot base | 12.31 |
+| ceiling: best bar of either reading (bar oracle, pilot + rule base) | 9.71 |
+
+Its gate was <= 20 and the prediction 22 (16-35). For scale (olimpic_test, so not
+paired): homr 18.6, Zeus 17.7, U-MusT 13.67, the best published. Its largest error is
+unmarked triplets (section 3); the rest is spread over pitch, duration and
+voice/backup tokens, where the detector makes more errors in every category but
+tuplets.
+
+The swap fusion is 1.95 SER better than the pilot (95% CI by piece 0.73-3.30), 1.04
+better than pilot + rule (0.31-1.86) and 5.76 better than the detector (4.35-7.17).
+It needs no fitting, so it carries to a test set unchanged. The bar oracle shows
+how much more a better chooser (render-and-compare, learned costs) could get from
+the same two readings: 2.5 SER. That gap is the next fusion step, after the test
+measurement: a learned bar selector (features of both bars, the sequence model's
+scores of each, bar arithmetic, the detector's confidences; trained on rendered
+systems read by both, never on benchmark data), then render-and-compare between the
+two bars where they disagree.
+
+### olimpic_test, measured once (all 1,493 scanned systems)
+
+| Reading | LMX SER | paired vs detector r3 (95% CI by piece) |
+|---|---|---|
+| detector r3 + solver | 17.40 | |
+| sequence pilot | 12.80 | -4.60 (-6.17..-3.09) |
+| pilot + tuplet rule | 12.79 | -4.62 (-6.16..-3.15) |
+| **fused (swap, chosen on dev)** | **12.39** | -5.02 (-6.19..-3.83) |
+
+The official tools give the fused reading 12.387 (CI 10.88-14.14), the same as our
+scorer. **Headline, on the 1,422 test systems with no near-duplicate in training**
+(no training score holds >= 25 % of their rare fingerprints): **fused 12.44**, pilot
+12.87, detector r3 17.51 (fused -5.07, CI -6.29..-3.85); 12.39 on all systems. 71 test
+systems (25 pieces) were flagged; every reader does better on them (r3 14.92, fused
+11.19), so they do not carry the result. 122 systems have too few rare fingerprints
+to check and stay in.
+
+Published best on this test set: U-MusT 13.67 (their number, not paired). On the 260
+test systems homr read, paired: homr 18.43, fused 10.48 (-7.95, CI -9.71..-6.22). The
+tuplet rule was neutral on test (-0.02, CI -0.25..+0.18) after -0.91 on dev, so it
+fitted dev more than the music; hidden tuplet numbers in the training data are the
+real fix (section 3). The swap gained 0.40 over pilot + rule on test (CI -1.01..+0.20).
+OLiMPiC dev and test pieces were held out of training by MuseScore id and by
+composer and title (`train/seq_data.py`, `held_out`).
+
+## 7a. Pilot status before training (29 Dec 2026)
 
 **No model is trained yet, so there are no accuracy numbers of our own.** What is
-proven, on the CPU:
-- training: resume, validation SER by degradation kind, EMA checkpoints,
-  data-parallel with two processes, and the clean `--max-minutes` / `--max-gb` stops;
-- real benchmark images, end to end, through the job queue: 4 olimpic_dev systems read
-  by the `seq` engine (beam 2, bar-arithmetic bias, N-best kept), the detector on the
-  same systems (SER 22.0), and the fusion. Fed a deliberately untrained model, which
-  decodes 1,024 `measure` tokens, this run exposed two fusion bugs. The per-bar
-  "oracle" scored 382 against the sequence reading's 360. With no fitted rule, the
-  detector-based fusion swapped in every sequence bar (22 -> 99). Both are fixed and
-  covered by tests (section 4): now the fused reading equals the detector's (22.0) and
-  all four runaway readings are caught.
+proven, on the CPU: training (resume, validation SER by degradation kind, EMA
+checkpoints, data-parallel with two processes, clean `--max-minutes` / `--max-gb`
+stops, out-of-memory recovery, the ImageNet start) and real benchmark images end to
+end through the job queue (the `seq` engine, the detector, the fusion, whose two bugs a
+deliberately untrained model exposed and tests now cover). A CPU pilot is not worth
+it: ~2 systems/s in 2.3 GB for a 3M model, against the ~1M systems a model needs
+before its real-image SER means anything.
 
-**Why there is no CPU pilot.** Measured on this PC: `tiny` (3M), 4 threads, batch 8 at
-~400 tokens and ~850 px wide inputs takes ~4 s a step, i.e. ~2 systems/s, in 2.3 GB.
-The memory stays flat over 40 steps, and is the same with oneDNN off or with widths
-padded to 256 px: it is the activations (decoder attention over ~400 tokens x ~800
-image positions), not a leak. Each data-loader worker adds ~0.7 GB. An hour of the
-shared queue sees ~7k systems, while even a 3M model needs ~1M before its real-image
-SER means anything (~140 slot-hours of a CPU the other jobs need). The CPU delivers ~30
-GFLOP/s here (2 systems/s x 16 GFLOP); the laptop GPU should give ~10 TFLOP/s, a few
-hundred times more.
+**The laptop ladder** (`train/seq_ladder.py`) runs everything on the laptop GPU once the
+detector's runs leave it, one job at a time, each resumable, and only while the GPU is
+free (a game or another run makes it wait):
+1. timing of the three sizes (150 steps each), then one number of training systems per
+   run so that all of it fits ~30 GPU-hours;
+2. **the pilot**: `pilot_ct` (24M) from ImageNet weights on all the data rendered when
+   it starts (pinned: every later run trains on the same set, and each result records
+   its number of distinct systems); read on
+   all of olimpic_dev, and on 500 GrandStaff and 500 Camera-GrandStaff systems (beam 4);
+   **gate: olimpic_dev SER <= ~20** (Zeus 17.7, homr 18.6 on the scanned test);
+3. **fusion** with the detector's reading of olimpic_dev (learned solver costs): first
+   the per-bar ceiling, then the fused result; gate: >= 2 SER better than both;
+4. the same model from scratch (what the ImageNet start is worth);
+5. **the scaling ladder**: 11M / 24M / 59M x a quarter / all of the pinned data, each
+   read on the same 500 olimpic_dev systems. The
+   predicted SER of each run is written down before it starts, and the fitted curve
+   decides the big run.
 
-**Data on disk**: 8,197 training systems (4,033 Verovio-engraved from PDMX, PDMX songs
-and OpenScore Lieder; 4,164 from PDMX's MuseScore PDFs) and 2,143 validation systems,
-410 MB.
-
-**Next, in order:**
-1. The laptop-GPU pilot as soon as the detector's runs leave the GPU:
-   `PRIMAVISTA_DATA=... PY=<CUDA python> GATE=<job queue> bash train/seq_pilot.sh`.
-   It renders to 100k systems (~9 core-hours, in the background, 3 workers), times 200
-   steps, then trains the 23M model for 20k steps x 64 systems (~1.3M seen; at an
-   estimated 30-50 systems/s, 7-12 h). It then reads olimpic_dev, GrandStaff and
-   Camera-GrandStaff with beam 4, and fuses with the detector on olimpic_dev. The bar
-   oracle of that fusion says how much fusion can add before any money is spent.
-2. Or straight to the rented main run (section 6). It does not need the pilot to
-   start: its 300-step timing and its validation SER at 5k steps are the go / no-go
-   signals, and the `--keep-every` checkpoints allow an early stop.
+**Data on disk** (29 Dec, before the overnight rendering): 8,197 training systems
+(4,033 Verovio-engraved, 4,164 from MuseScore PDFs) and 2,143 validation systems.
+Rendering continues through the shared job queue (three loops, so a chunk is always
+waiting); what is rendered after the pilot starts serves the next, larger run. A pilot
+that misses its gate on fewer than ~60k distinct systems is rerun once the data exists
+before the recipe is judged.

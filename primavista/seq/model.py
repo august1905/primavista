@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, asdict
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .tokens import BOS, EOS, PAD, VOCAB
 
@@ -61,6 +62,13 @@ CONFIGS = {
                     scale=0.4, height=256),
     # ~24M: laptop-GPU pilot
     "pilot": Config(),
+    # The scaling ladder (~11M / ~24M / ~59M): the encoder is ConvNeXt-tiny's first
+    # three stages, 96-192-384 wide, so torchvision's ImageNet weights fit it
+    # (train/seq_train.py --pretrained; small_ct takes the first blocks of each stage)
+    "small_ct": Config(dims=(96, 192, 384), depths=(2, 2, 4), d_model=256, enc_layers=1, dec_layers=4, heads=8),
+    "pilot_ct": Config(dims=(96, 192, 384), depths=(3, 3, 9), d_model=320, enc_layers=1, dec_layers=6, heads=8),
+    "base_ct": Config(dims=(96, 192, 384), depths=(3, 3, 9), d_model=512, enc_layers=4, dec_layers=8, heads=8,
+                      drop_path=0.15),
     # ~100M: rented main run
     "main": Config(dims=(96, 192, 384), depths=(3, 3, 12), d_model=640, enc_layers=4, dec_layers=10, heads=10,
                    scale=0.5, height=352, drop_path=0.15),
@@ -138,21 +146,32 @@ class Encoder(nn.Module):
         self.tf = nn.TransformerEncoder(layer, cfg.enc_layers, enable_nested_tensor=False) if cfg.enc_layers else None
         self.norm = nn.LayerNorm(cfg.d_model)
         self.d = cfg.d_model
+        self.grad_ckpt = False      # training: recompute each block in the backward pass (memory)
 
     def forward(self, x, mask=None):
         """x (B, 1, H, W) -> memory (B, h*w, d), key padding mask (B, h*w)."""
+        ck = self.grad_ckpt and self.training and torch.is_grad_enabled()
+        if self.downs and self.downs[0][1].weight.is_contiguous(memory_format=torch.channels_last):
+            x = x.contiguous(memory_format=torch.channels_last)     # see SeqReader.channels_last
         x = self.stem(x)
         for i, st in enumerate(self.stages):
             if i > 0:
                 x = self.downs[i - 1](x)
-            x = st(x)
+            if ck:
+                for blk in st:
+                    x = checkpoint(blk, x, use_reentrant=False)
+            else:
+                x = st(x)
         B, C, h, w = x.shape
         x = self.proj(x.flatten(2).transpose(1, 2))
         x = x + sine_2d(h, w, self.d, x.device).to(x.dtype)[None]
         kpm = None
         if mask is not None:
             kpm = mask[:, :h, :w].reshape(B, h * w)
-        if self.tf is not None:
+        if self.tf is not None and ck:
+            for layer in self.tf.layers:
+                x = checkpoint(layer, x, None, kpm, use_reentrant=False)
+        elif self.tf is not None:
             x = self.tf(x, src_key_padding_mask=kpm)
         return self.norm(x), kpm
 
@@ -219,6 +238,7 @@ class Decoder(nn.Module):
         self.out = nn.Linear(cfg.d_model, cfg.vocab, bias=False)
         self.out.weight = self.emb.weight           # tied
         self.scale = math.sqrt(cfg.d_model)
+        self.grad_ckpt = False
 
     def forward(self, tok, mem, mem_mask=None, caches=None, ckvs=None, start=0):
         T = tok.shape[1]
@@ -226,8 +246,12 @@ class Decoder(nn.Module):
         x = self.emb(tok) * self.scale + self.pos(pos)[None]
         if ckvs is None:
             ckvs = [layer.cross_kv(mem) for layer in self.layers]
+        ck = self.grad_ckpt and self.training and torch.is_grad_enabled() and caches is None
         for i, layer in enumerate(self.layers):
-            x = layer(x, ckvs[i], mem_mask, None if caches is None else caches[i])
+            if ck:
+                x = checkpoint(layer, x, ckvs[i], mem_mask, use_reentrant=False)
+            else:
+                x = layer(x, ckvs[i], mem_mask, None if caches is None else caches[i])
         return self.out(self.ln(x))
 
 
@@ -255,6 +279,19 @@ class SeqReader(nn.Module):
     def forward(self, img, tok_in, mask=None):
         mem, kpm = self.enc(img, mask)
         return self.dec(tok_in, mem, kpm)
+
+    def set_grad_ckpt(self, on=True):
+        """Activation checkpointing for training (encoder blocks and layers,
+        decoder layers): about a third more compute, a fraction of the memory."""
+        self.enc.grad_ckpt = self.dec.grad_ckpt = bool(on)
+        return self
+
+    def channels_last(self):
+        """Keep the encoder's feature maps channels-last (NHWC): the blocks'
+        LayerNorm and MLP work on channel-last views anyway, so the permutes
+        become free instead of copies, and cuDNN's depthwise convolutions run
+        on NHWC. Same results; checkpoints are saved contiguous."""
+        return self.to(memory_format=torch.channels_last)
 
     def n_params(self):
         return sum(p.numel() for p in self.parameters())

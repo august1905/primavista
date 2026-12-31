@@ -35,6 +35,7 @@ the same files stream from object storage on a rented GPU.
 import argparse
 import copy
 import csv
+import glob
 import io
 import json
 import os
@@ -58,6 +59,32 @@ REAL = os.path.join(DATA, "real_bench")
 VECPDF = os.path.join(DATA, "vecpdf", "data", "pdmx_pdf")     # MuseScore's PDFs of PDMX pieces
 
 GENRES_OK = ("classical", "folk", "religiousmusic")
+# MuseScore PDFs are scarce: their index takes the data pipeline's genre rule
+# (train/make_v3.py: everything but these genres, untagged pieces included)
+GENRES_OUT = re.compile(r"pop|rock|film|soundtrack|movie|anime|game|rap|hip|electronic|r&b|soul|disco|"
+                        r"metal|k-pop|musical|tv", re.I)
+
+
+EXCLUDE_SYSTEMS = os.path.join(SEQ, "contam", "exclude_systems.jsonl")
+
+
+def excluded(extra=()):
+    """(source, id) of scores that must not be trained on: seq/exclude.jsonl,
+    written by train/seq_exclude.py (benchmark pieces and their near copies),
+    and the files in `extra` (the same format)."""
+    out = set()
+    for p in (os.path.join(SEQ, "exclude.jsonl"), *extra):
+        if p and os.path.exists(p):
+            with open(p, encoding="utf-8") as f:
+                out |= {(r["source"], str(r["id"])) for r in map(json.loads, filter(str.strip, f))}
+    return out
+
+
+def excluded_all():
+    """excluded() and the system-level matches (train/seq_contam.py: scores holding
+    >= 25 % of a benchmark system's or page's rare fingerprints): what every run and
+    every rendering from 31 Dec 2026 on leaves out."""
+    return excluded((EXCLUDE_SYSTEMS,))
 # engraved SMuFL fonts (Petaluma, a handwritten jazz face, is left out: no benchmark
 # or target print looks like it)
 FONTS = ["Leipzig", "Bravura", "Leland", "Gootville"]
@@ -343,6 +370,30 @@ def enrich(root, rng, p=0.5):
     return added
 
 
+def hide_tuplet_numbers(root, rng, p=0.5, keep=2, all_share=0.2):
+    """With probability p (for a score with tuplets), hides the number and the
+    bracket of tuplet groups the way printed music does once a passage has shown
+    a few: in `all_share` of those scores all of them, otherwise every group after
+    the first `keep` of a passage (tuplet groups in consecutive measures). The
+    time-modification stays, so the tokens still say 3in2: the reader must infer
+    unmarked triplets from beaming, the other voices and the meter, as olimpic's
+    scans demand. Changes `root` in place; returns the number of groups hidden."""
+    starts = [(k, t) for k, m in enumerate(root.findall("part")[-1].findall("measure"))
+              for t in m.iter("tuplet") if t.get("type") == "start"]
+    if not starts or rng.random() >= p:
+        return 0
+    hide_all = rng.random() < all_share
+    hidden, run, last = 0, 0, None
+    for k, t in starts:
+        run = run + 1 if last is not None and k - last <= 1 else 1
+        last = k
+        if hide_all or run > keep:
+            t.set("bracket", "no")
+            t.set("show-number", "none")
+            hidden += 1
+    return hidden
+
+
 # ======================================================================== rendering
 _R = None
 
@@ -533,9 +584,10 @@ def render_systems(root, rng, font=None, max_pages=2, piece_end=True):
 # ======================================================================== MuseScore's engraving
 def build_mscore_index(log=print):
     """PDMX pieces whose MuseScore PDF is on disk (vecpdf/data/pdmx_pdf) ->
-    seq/index_mscore.jsonl, under index.jsonl's rules (licence-clean,
-    classical / folk / religious, held-out
-    pieces dropped; duplicate uploads kept)."""
+    seq/index_mscore.jsonl: licence-clean, held-out pieces dropped, the data
+    pipeline's genre rule (GENRES_OUT); duplicate uploads kept (another
+    engraving of known music; seq_exclude.py checks them against the
+    benchmarks)."""
     import collections
     ids, keys, _ = held_out()
     with open(os.path.join(SOURCES, "pdmx", "PDMX.csv"), encoding="utf-8") as f:
@@ -551,7 +603,7 @@ def build_mscore_index(log=print):
             if row["subset:no_license_conflict"] != "True":
                 skipped["licence"] += 1
                 continue
-            if not any(g in GENRES_OK for g in (row["genres"] or "").split("-")):
+            if GENRES_OUT.search(row["genres"] or ""):
                 skipped["genre"] += 1
                 continue
             # duplicates of other uploads are kept (another engraving of known music);
@@ -702,7 +754,7 @@ def _plan(index, split, seed):
         key = ("pdmx" if r["source"] == "pdmx_mscore" else r["source"]) + r["id"]
         h = int.from_bytes(__import__("hashlib").sha1(key.encode()).digest()[:4], "little")
         is_val = h % 50 == 0
-        if (split == "val") == is_val:
+        if split.startswith("val") == is_val:
             out.append(r)
     rng = random.Random(seed)
     rng.shuffle(out)
@@ -733,6 +785,7 @@ def score_job(args):
             a = 0
         root = window(root, a, min(n, a + span))
         enrich(root, rng, ENRICH_P)
+        hide_tuplet_numbers(root, rng, HIDE_TUPLETS_P)
         font = FONTS[seed % len(FONTS)]
         sysl = render_systems(root, rng, font=font, piece_end=a + span >= n)
     except Exception as e:  # noqa: BLE001 - a score that fails is skipped and logged
@@ -784,6 +837,8 @@ class ShardWriter:
 
 BOOST = {"openscore_lieder": 4, "pdmx_song": 2}    # songs are OLiMPiC's domain: drawn more often
 ENRICH_P = 0.5      # share of windows given the slurs, staccatos and arpeggios PDMX lacks (enrich())
+HIDE_TUPLETS_P = 0.6   # share of scores with tuplets whose later groups lose their printed 3 (from 31 Dec;
+                       # the ladder's pinned data was rendered before, without it)
 
 
 SOURCE_KINDS = {    # --source: (index, shard folder suffix, worker, passes over the scores)
@@ -792,19 +847,29 @@ SOURCE_KINDS = {    # --source: (index, shard folder suffix, worker, passes over
 }
 
 
-def make_shards(split, systems, workers, seed=0, per_shard=1000, log=print, source="verovio"):
+def make_shards(split, systems, workers, seed=0, per_shard=1000, log=print, source="verovio", max_minutes=0):
     """Render until `systems` samples are written to seq/shards/<split>/
-    (<split>_ms/ for MuseScore's PDFs). Resumable: finished shards are kept,
-    the score list continues after the last score used (progress.json)."""
+    (<split>_ms/ for MuseScore's PDFs; a split named val* holds the
+    validation scores). Resumable: finished shards are kept, the score list
+    continues after the last score used (progress.json). Scores in
+    seq/exclude.jsonl are skipped. max_minutes: stop cleanly after this long
+    (a slot of a shared job queue); rerun to continue."""
     from concurrent.futures import ProcessPoolExecutor
     index_name, suffix, job_name, passes = SOURCE_KINDS[source]
     job = globals()[job_name]
     with open(os.path.join(SEQ, index_name), encoding="utf-8") as f:
         index = [json.loads(x) for x in f]
+    bad = excluded_all()
+    folder = os.path.join(SEQ, "shards", split + suffix)
+    if source == "mscore":    # a MuseScore PDF gives the same systems every time: one folder renders it
+        for other in glob.glob(os.path.join(SEQ, "shards", "*", "samples.jsonl")):
+            if os.path.dirname(other) != folder:
+                with open(other, encoding="utf-8") as f:
+                    bad |= {(r["source"], r["id"]) for r in map(json.loads, f) if r["source"] == "pdmx_mscore"}
+    index = [r for r in index if (r["source"], r["id"]) not in bad]
     plan = _plan(index, split, seed)
     plan = [r for r, k in zip(plan, _repeats(plan, seed)) for _ in range(k)]
     random.Random(seed + 1).shuffle(plan)
-    folder = os.path.join(SEQ, "shards", split + suffix)
     os.makedirs(folder, exist_ok=True)
     prog_path = os.path.join(folder, "progress.json")
     prog = {"next_score": 0, "written": 0, "shards": 0, "errors": 0, "seconds": 0.0, "cpu_render_s": 0.0}
@@ -832,6 +897,9 @@ def make_shards(split, systems, workers, seed=0, per_shard=1000, log=print, sour
 
     with ProcessPoolExecutor(workers) as ex:
         while prog["written"] + w.n < systems and i < len(plan) * passes:
+            if max_minutes and time.time() - t0 > 60 * max_minutes:
+                log(f"{split}: stopping after {max_minutes} min; rerun to continue")
+                break
             batch = []
             while len(batch) < workers * 4 and i < len(plan) * passes:
                 rec = plan[i % len(plan)]
@@ -867,11 +935,13 @@ def make_shards(split, systems, workers, seed=0, per_shard=1000, log=print, sour
 
 def pack(out=None, log=print):
     """Everything a rented machine needs to render the shards itself, as one
-    tar relative to $PRIMAVISTA_DATA: the two indexes, the MusicXML and
-    MuseScore PDFs they name, the SMuFL fonts. (The benchmarks stay here.)"""
+    tar relative to $PRIMAVISTA_DATA: the two indexes, the exclusion lists, the
+    MusicXML and MuseScore PDFs they name, the SMuFL fonts. (The benchmarks stay
+    here; only the lists of training scores to leave out travel.)"""
     out = out or os.path.join(SEQ, "upload", "seq_sources.tar")
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    files = [os.path.join(SEQ, "index.jsonl"), os.path.join(SEQ, "index_mscore.jsonl")]
+    files = [os.path.join(SEQ, "index.jsonl"), os.path.join(SEQ, "index_mscore.jsonl"),
+             os.path.join(SEQ, "exclude.jsonl"), EXCLUDE_SYSTEMS]
     for name in ("index.jsonl", "index_mscore.jsonl"):
         with open(os.path.join(SEQ, name), encoding="utf-8") as f:
             for line in f:
@@ -929,6 +999,7 @@ def main():
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--per-shard", type=int, default=1000)
+    ap.add_argument("--max-minutes", type=float, default=0, help="shards: stop cleanly after this long")
     ap.add_argument("--n", type=int, default=30)
     ap.add_argument("--source", choices=list(SOURCE_KINDS), default="verovio",
                     help="verovio: rendered here; mscore: MuseScore's PDFs of PDMX pieces")
@@ -939,7 +1010,7 @@ def main():
     if a.cmd == "index":
         (build_mscore_index if a.source == "mscore" else build_index)(log)
     elif a.cmd == "shards":
-        make_shards(a.split, a.systems, a.workers, a.seed, a.per_shard, log, a.source)
+        make_shards(a.split, a.systems, a.workers, a.seed, a.per_shard, log, a.source, a.max_minutes)
     elif a.cmd == "bench":
         bench(a.n, log)
     elif a.cmd == "weights":

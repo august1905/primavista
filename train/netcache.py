@@ -1,4 +1,4 @@
-"""A disk cache of the network's output (net.infer), for experiments that
+"""A disk cache of the network's output (backends.infer, whichever backend runs it), for experiments that
 re-read the same lines many times with a fixed model (rule changes, solver
 costs): the assembler then runs without the network.
 
@@ -16,13 +16,14 @@ _orig = None
 
 
 def install(directory):
-    """Wrap primavista.net.infer with the cache (idempotent)."""
+    """Wrap primavista.backends.infer (what the reader calls, on ONNX Runtime or
+    PyTorch) with the cache (idempotent)."""
     global _orig
-    from primavista import net, reader
+    from primavista import backends, reader
     os.makedirs(directory, exist_ok=True)
     if _orig is not None:
         return
-    _orig = net.infer
+    _orig = backends.infer
     mp = reader.model_path() or ""
     tag = "none"
     if mp:
@@ -56,4 +57,4 @@ def install(directory):
                             scale=np.float64(out["scale"]), alts=np.asarray(json.dumps(out.get("alts") or [])))
         os.replace(tmp, path)
         return out
-    net.infer = infer
+    backends.infer = infer

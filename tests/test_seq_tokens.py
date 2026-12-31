@@ -189,3 +189,13 @@ def test_fusion_oracle_never_worse_than_its_base():
     # tokens before the first bar survive a fusion
     c2 = F.item_candidates(gold, det, ["clef:G2"] + det)
     assert F.fuse(c2, lambda r: False)[:1] == ["clef:G2"]
+
+
+def test_edit_distance_bit_parallel_equals_the_dynamic_programme():
+    import random
+    rng = random.Random(0)
+    for _ in range(500):
+        a = [rng.choice("abcde") for _ in range(rng.randint(0, 70))]
+        b = [rng.choice("abcde") for _ in range(rng.randint(0, 70))]
+        assert T.edit_distance(a, b) == T._edit_distance_dp(a, b)
+    assert T.edit_distance([], ["a"]) == 1 and T.edit_distance(["a", "b"], ["b"]) == 1

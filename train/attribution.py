@@ -77,11 +77,12 @@ def read_line(stem, model, oracle=(), state=None):
     import cv2
     import musicxml_events
     import taxonomy
-    from primavista import assemble, detections, musicxml, net, reader
+    from primavista import assemble, backends, detections, musicxml, reader
     with open(stem + ".json", encoding="utf-8") as f:
         js = json.load(f)
     gray = detections.read_gray(stem + ".png")
-    orig = net.infer
+    # the reader runs the network through backends.infer (ONNX Runtime or PyTorch): the oracle wraps that
+    orig = backends.infer
     if oracle:
         import reader_data as rd
         names = list(taxonomy.NAMES)
@@ -92,8 +93,8 @@ def read_line(stem, model, oracle=(), state=None):
             cls |= set(GROUPS[g][0])
             masks |= set(GROUPS[g][1])
 
-        def patched(m, g_, interline=None, **kw):
-            r = orig(m, g_, interline=interline, **kw)
+        def patched(m, g_, **kw):
+            r = orig(m, g_, **kw)
             objs = [o for o in r["objects"] if o[0] not in cls]
             for c, cx, cy, w, h in tr:
                 if int(c) in cls:
@@ -102,11 +103,11 @@ def read_line(stem, model, oracle=(), state=None):
             for n in masks:
                 mk[n] = (((m16 >> taxonomy.MASK_BITS[n]) & 1) * 255).astype(np.uint8)
             return {**r, "objects": objs, "masks": mk}
-        net.infer = patched
+        backends.infer = patched
     try:
         dets, system, _ = reader.detect(gray, model)
     finally:
-        net.infer = orig
+        backends.infer = orig
     res, _, a = assemble.assemble(dets, state=dict(state or {}), system=system)
     pred = None
     try:

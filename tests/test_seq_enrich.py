@@ -62,3 +62,17 @@ def test_repeats_follow_boost_and_weights(tmp_path, monkeypatch):
     (tmp_path / "weights.json").write_text('{"pdmx:3": 2.5}')
     reps = [D._repeats(index, s)[2] for s in range(200)]
     assert set(reps) == {2, 3} and abs(sum(reps) / len(reps) - 2.5) < 0.15
+
+
+def test_tuplet_numbers_hidden_after_the_first_groups_tokens_unchanged():
+    bar = ("measure C4 voice:1 eighth 3in2 stem:up staff:1 beam:begin tuplet:start D4 eighth 3in2 "
+           "E4 eighth 3in2 beam:end tuplet:stop F4 eighth 3in2 beam:begin tuplet:start G4 eighth 3in2 "
+           "A4 eighth 3in2 beam:end tuplet:stop ")
+    toks = (BAR[:BAR.index("C5")] + (bar * 3).split()[1:])
+    root = T._root_of(T.tokens_to_musicxml(toks))
+    before = T.linearize_part(root.find("part"))
+    assert D.hide_tuplet_numbers(root, random.Random(0), p=1.0, keep=2, all_share=0.0) == 4
+    shown = [t.get("show-number") for t in root.iter("tuplet") if t.get("type") == "start"]
+    assert shown == [None, None, "none", "none", "none", "none"]
+    assert T.linearize_part(root.find("part")) == before          # the truth still has 3in2
+    assert D.hide_tuplet_numbers(root, random.Random(0), p=0.0) == 0

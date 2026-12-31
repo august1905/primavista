@@ -67,9 +67,9 @@ def jitter(img, rng):
             out = cv2.copyMakeBorder(out, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
         H, W = out.shape
         out = out[pad + t:H - pad - b, pad + l:W - pad - r]
-    if rng.random() < 0.4:
+    if rng.random() < 0.4:      # the page step deskews: real crops tilt by 0.04-0.13 spaces (p50-p90)
         H, W = out.shape
-        a = rng.normal(0, 0.35)
+        a = rng.normal(0, 0.4 if rng.random() < 0.1 else 0.12)
         M = cv2.getRotationMatrix2D((W / 2, H / 2), a, 1.0)
         out = cv2.warpAffine(out, M, (W, H), flags=cv2.INTER_LINEAR, borderValue=255)
     return out
