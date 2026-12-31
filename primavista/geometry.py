@@ -708,7 +708,16 @@ def find_staves(gray, dark=None, S=None):
         found = _find(gray, dark, s_try, lw)
         if key(found) > key(best):
             best, s_best = found, s_try
-    if best and min(t["ink"] for t in best) < BROKEN:
+    if not best:
+        # every staff's lines broken into dashes (a 1-bit scan of a
+        # thin-lined print): no staff of the first look can call for the
+        # second, so the page is read with the gaps bridged
+        for s_try in tries:
+            found = _find(gray, dark, s_try, lw, close=1.0)
+            if key(found) > key(best):
+                best, s_best = found, s_try
+        return best
+    if min(t["ink"] for t in best) < BROKEN:
         best = _rescue_broken(gray, dark, s_best, lw, best)
     return best
 

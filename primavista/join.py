@@ -42,6 +42,7 @@ def join(paths, out, title=None):
     if root is None:
         raise ValueError("no systems to join")
     _pair_slurs(part)
+    _pair_pedals(part)
     _close_endings(part)
     if title:
         w = ET.Element("work")
@@ -129,3 +130,51 @@ def _pair_slurs(part):
             for nt in n.findall("notations"):
                 if not len(nt):
                     n.remove(nt)
+
+
+def _pedal_stop(like, voice=True):
+    """A <direction> releasing the pedal, under the same staff as `like` (a
+    pedal's <direction>), in its voice (voice=True) or none."""
+    d = ET.Element("direction", {"placement": like.get("placement", "below")})
+    p = like.find("direction-type/pedal")
+    attrs = {"type": "stop"}
+    for k in ("line", "sign"):
+        if p is not None and p.get(k) is not None:
+            attrs[k] = p.get(k)
+    ET.SubElement(ET.SubElement(d, "direction-type"), "pedal", attrs)
+    if voice and like.find("voice") is not None:
+        ET.SubElement(d, "voice").text = like.findtext("voice")
+    ET.SubElement(d, "staff").text = like.findtext("staff") or "1"
+    return d
+
+
+def _pair_pedals(part):
+    """Pedal marks as a reader rebuilds them, in the file's order (music21
+    keeps only the pedals whose start and release it sees, a release first):
+    a "Ped." while the pedal is still down releases it there first (its
+    star was not read); a release with no pedal down (its "Ped." not read,
+    or a mark misread) is dropped; a pedal still down at the end of the
+    piece is released there."""
+    down = None
+    ms = part.findall("measure")
+    for m in ms:
+        for d in list(m.findall("direction")):
+            for dt in list(d.findall("direction-type")):
+                p = dt.find("pedal")
+                if p is None:
+                    continue
+                if p.get("type") == "start":
+                    if down is not None:
+                        m.insert(list(m).index(d), _pedal_stop(d))
+                    down = d
+                elif p.get("type") == "stop":
+                    if down is None:
+                        d.remove(dt)
+                    else:
+                        down = None
+            if d.find("direction-type") is None:
+                m.remove(d)
+    if down is not None and ms:
+        last = ms[-1]
+        right = [i for i, e in enumerate(last) if e.tag == "barline" and e.get("location", "right") == "right"]
+        last.insert(right[0] if right else len(last), _pedal_stop(down, voice=False))

@@ -108,6 +108,12 @@ N_READINGS = 3        # alternative readings kept per bar that SOUND different f
 # (Assembler._stems_to_free_heads)
 RUNON_LONG = 2.5
 RUNON_INK = 0.2
+# two stem pieces of one direction in one column, a gap of at most JOIN_GAP
+# interlines between one's head end and the other's free end, are one
+# chord's stem where the column's heads cover the gap or ink runs along
+# JOIN_INK of its rows (Assembler._join_split_stems)
+JOIN_GAP = 1.6
+JOIN_INK = 0.5
 # time signatures: a digit the net is less sure of than TS_SURE leaves the
 # meter to the notes; one seen at TS_SEEN marks that a time signature is
 # printed there at all (fonts the net knows read 0.9+; a jazz font's 6 read
@@ -213,6 +219,64 @@ KEY_REACH_CLEF = 2.4
 HEAD_KIND = {"notehead_black": "black", "notehead_small_black": "black", "notehead_half": "half",
              "notehead_small_half": "half", "notehead_whole": "whole", "notehead_small_whole": "whole",
              "notehead_breve": "breve"}
+
+# Grace and cue heads are drawn at 60-75 % of their engraving's own
+# noteheads (engravers' convention; our renders go to 85 %). The network
+# tells them apart by size for the staff spacing, so in an engraving whose
+# every notehead is small for its spacing it calls many ordinary heads small,
+# often below the score floor (HEAD_SCORE) too. A "small" head that is not
+# clearly smaller than the system's ordinary heads of its shape is an
+# ordinary head: SMALL_AS_NORMAL is the size ratio (box side, geometric mean)
+# from which it counts as one, measured against the median of at least
+# SMALL_REF_HEADS ordinary heads. Set on generated pages only (graces, cue
+# passages, every head drawn at 0.7-1.0 of the font's size): of 1,153 grace
+# and cue heads one comes above 0.88 of its system's ordinary heads; of 1,444
+# ordinary heads called small on pages drawn at 0.8, two come below 0.9.
+HEAD_SCORE = 0.3
+SMALL_AS_NORMAL = 0.9
+SMALL_REF_HEADS = 4
+
+
+# A faint head whose box overlaps a kept head's (centres closer than
+# FAINT_OVERLAP of their half-sizes added, both ways) is a second, shifted
+# reading of that head (seen beside graces), not a head of its own: no two
+# noteheads overlap that much. Set on generated pages: it takes 2 of 4 faint
+# heads on the page bench (both beside a grace), none of 1,476 ordinary heads
+# called small on generated photos and curled pages.
+FAINT_OVERLAP = 0.7
+
+
+def _same_place(a, b, il):
+    return abs(a.x - b.x) < 0.35 * il and abs(a.y - b.y) < 0.3 * il
+
+
+def _overlap(a, b):
+    return (abs(a.x - b.x) < FAINT_OVERLAP * (a.g.w + b.g.w) / 2
+            and abs(a.y - b.y) < FAINT_OVERLAP * (a.g.h + b.g.h) / 2)
+
+
+def small_heads_as_normal(heads, faint=(), il=1.0):
+    """(the heads of `heads` (Head) the network called small that are as big
+    as the system's ordinary heads, the heads of `faint` (small heads below
+    HEAD_SCORE) as big as them that stand where no head of `heads` stands
+    and overlap none): both are ordinary heads (see SMALL_AS_NORMAL). Black
+    and half heads are compared with each other, whole heads with whole
+    heads."""
+    out, admit = [], []
+    for group in (("black", "half"), ("whole",)):
+        normal = [math.sqrt(h.g.w * h.g.h) for h in heads if not h.small and h.kind in group]
+        if len(normal) < SMALL_REF_HEADS:
+            continue
+        ref = float(np.median(normal))
+
+        def big(h):
+            return h.small and h.kind in group and math.sqrt(h.g.w * h.g.h) >= SMALL_AS_NORMAL * ref
+
+        out += [h for h in heads if big(h)]
+        for h in sorted(faint, key=lambda h: -h.g.score):
+            if big(h) and not any(_same_place(h, o, il) or _overlap(h, o) for o in heads + admit):
+                admit.append(h)
+    return out, admit
 
 
 def _alt_probs(glyphs, kinds):
@@ -414,6 +478,7 @@ class Assembler:
         self._heads()
         self._clefs_keys_times()
         self._attach_heads_to_stems()
+        self._weak_heads_on_bare_stems()
         self._stems_to_free_heads()
         self._stems_under_beams()
         self.cut_rows = sorted(set(self.cut_rows) | set(self._stem_cliffs()))
@@ -570,12 +635,16 @@ class Assembler:
 
     # ------------------------------------------------------------------ heads
     def _heads(self):
-        heads = []
+        heads, faint = [], []
         k = 0
         for g in self.d.glyphs:
-            if not g.cls.startswith("notehead_") or g.score < 0.3:
+            if not g.cls.startswith("notehead_"):
                 continue
             small = g.cls.startswith("notehead_small")
+            if g.score < HEAD_SCORE:
+                if small:
+                    faint.append(g)
+                continue
             kind = g.cls.split("_")[-1]
             if kind == "x":
                 kind = "black"
@@ -585,10 +654,14 @@ class Assembler:
         heads.sort(key=lambda h: -h.g.score)
         keep = []
         for h in heads:
-            if any(abs(h.x - o.x) < 0.35 * self.il and abs(h.y - o.y) < 0.3 * self.il for o in keep):
+            if any(_same_place(h, o, self.il) for o in keep):
                 continue
             keep.append(h)
-        self.heads = sorted(keep, key=lambda h: (h.x, h.y))
+        faint = [Head(g, g.cls.split("_")[-1], True, k + i) for i, g in enumerate(faint)]
+        big, admit = small_heads_as_normal(keep, faint, self.il)
+        for h in big + admit:
+            h.small = False
+        self.heads = sorted(keep + admit, key=lambda h: (h.x, h.y))
         ledger = self.bin("ledger_line")
         for h in self.heads:
             self._head_staff(h, ledger)
@@ -1432,6 +1505,7 @@ class Assembler:
             else:
                 s.dir = "down"
             s.small = sum(h.small for h, _ in s.heads) * 2 > len(s.heads)
+        self._join_split_stems()
         self._stems_through_stacked_heads(tol)
         self._split_shared_stem_lines()
         # a head on two stems (opposite sides) is shared by two voices only if it
@@ -1469,6 +1543,143 @@ class Assembler:
                 h.stems.remove(far)
                 far[0].heads = [p for p in far[0].heads if p[0] is not h]
         self.stems = [s for s in self.stems if s.heads or s.length >= 2.5 * il]
+
+    def _join_split_stems(self):
+        """Two stem pieces of one direction in one column of one staff, the
+        head end of one (its heads there) meeting the free end of the other
+        across a gap of at most JOIN_GAP interlines with no beam in it, are
+        one chord's stem the net lost beside or between the chord's heads:
+        joined where heads of the column cover the gap or ink runs along
+        JOIN_INK of its rows. Regression: OLiMPiC dev, chords read as two
+        notes in one voice (a quarter and an 8th, the bar overfull), the
+        stem's piece through the lower heads ending 0.65 to 1.5 interlines
+        short of the upper head."""
+        il = self.il
+        beam = self.bin("beam")
+        H, W = beam.shape if beam is not None else (0, 0)
+
+        def covered(x, ya, yb):
+            ivs = sorted((h.y - 0.6 * il, h.y + 0.6 * il) for h in self.heads
+                         if min(abs(h.x1 - x), abs(h.x0 - x)) <= 0.4 * il and h.y + 0.6 * il >= ya and h.y - 0.6 * il <= yb)
+            y = ya
+            for lo, hi in ivs:
+                if lo > y + 0.2 * il:
+                    return False
+                y = max(y, hi)
+            return y >= yb - 0.2 * il
+
+        joined = True
+        while joined:
+            joined = False
+            ss = sorted((s for s in self.stems if s.heads and s.dir in ("up", "down")), key=lambda s: s.x)
+            for i, s in enumerate(ss):
+                for t in ss[i + 1:]:
+                    if t.x - s.x > 0.3 * il:
+                        break
+                    if t.dir != s.dir or t.small != s.small:
+                        continue
+                    a, b = (s, t) if s.y0 < t.y0 else (t, s)
+                    gap = b.y0 - a.y1
+                    if not -0.2 * il < gap <= JOIN_GAP * il:
+                        continue
+                    if len({h.staff for h, _ in a.heads + b.heads}) != 1:
+                        continue
+                    # the head end of the one meets the free end of the other
+                    head_end = a if s.dir == "up" else b
+                    ye = head_end.y1 if s.dir == "up" else head_end.y0
+                    if min(abs(h.y - ye) for h, _ in head_end.heads) > 0.6 * il:
+                        continue
+                    x = (s.x + t.x) / 2
+                    if beam is not None and gap > 0:
+                        x0, x1 = int(max(0, x - 0.3 * il)), int(min(W, x + 0.3 * il + 1))
+                        if beam[int(max(0, a.y1)):int(min(H, b.y0 + 1)), x0:x1].any():
+                            continue
+                    if gap > 0 and not covered(x, a.y1, b.y0):
+                        ink = self._ink_along(x, a.y1, b.y0)
+                        if ink is None or ink < JOIN_INK:
+                            continue
+                    a.y0, a.y1, a.w = min(a.y0, b.y0), max(a.y1, b.y1), max(a.w, b.w)
+                    for h, side in b.heads:
+                        # (a head on both pieces keeps one link)
+                        links = []
+                        for o, sd in h.stems:
+                            o = a if o is b else o
+                            if o is not a or all(q is not a for q, _ in links):
+                                links.append((o, sd))
+                        h.stems = links
+                        if all(o is not h for o, _ in a.heads):
+                            a.heads.append((h, side))
+                    a.small = sum(h.small for h, _ in a.heads) * 2 > len(a.heads)
+                    self.stems = [o for o in self.stems if o is not b]
+                    joined = True
+                    break
+                if joined:
+                    break
+
+    def _weak_heads_on_bare_stems(self):
+        """A stem with no head takes the head the net was unsure of (a black
+        or half head scored under its threshold, from reader.WEAK_HEAD: kept
+        in Detections.weak) at one of its ends, on the stem's side: the
+        strongest there, with the unsure heads of its column along the stem
+        beyond it (a chord). On real scans the net scores heads lower than on
+        the rendered pages its thresholds were set on; a head missed beside
+        its stem leaves the stem bare. Regression: OLiMPiC dev, bars whose
+        notes never reached the solver (heads short of the truth); on 48
+        spent systems 64 such heads sat on bare stems."""
+        il = self.il
+        weak = [g for g in getattr(self.d, "weak", None) or () if g.cls in ("notehead_black", "notehead_half")]
+        if not weak:
+            return
+        tol = 0.35 * il
+        ledger = self.bin("ledger_line")
+        k = max([h.id for h in self.heads] + [-1]) + 1
+        taken = set()
+        added = []
+        for s in sorted(self.stems, key=lambda s: s.x):
+            if s.heads:
+                continue
+
+            def at(g, y):
+                return (id(g) not in taken and min(abs(g.x1 - s.x), abs(g.x0 - s.x)) <= tol
+                        and abs(g.cy - y) <= 0.6 * il
+                        and not any(abs(g.cx - h.x) < 0.4 * il and abs(g.cy - h.y) < 0.4 * il for h in self.heads))
+            best = None
+            for end, d in ((s.y1, "up"), (s.y0, "down")):
+                for g in weak:
+                    if at(g, end) and (best is None or g.score > best[0].score):
+                        best = (g, d)
+            if best is None:
+                continue
+            g, d = best
+            # (the unsure heads of its column along the stem: a chord)
+            col = [o for o in weak if o is not g and id(o) not in taken and abs(o.cx - g.cx) <= 0.3 * il
+                   and s.y0 - 0.6 * il <= o.cy <= s.y1 + 0.6 * il and o.cls == g.cls
+                   and not any(abs(o.cx - h.x) < 0.4 * il and abs(o.cy - h.y) < 0.4 * il for h in self.heads)]
+            new = []
+            for o in [g] + col:
+                h = Head(o, o.cls.split("_")[-1], False, k)
+                k += 1
+                self._head_staff(h, ledger)
+                if h.staff is None:
+                    continue
+                st = self.sys.staves[h.staff]
+                found, need = self._ledger_count(ledger, h, st, h.step)
+                if need >= 1 and found < need:
+                    continue
+                new.append(h)
+            if not new or new[0].g is not g:
+                continue
+            side = "L" if abs(g.x1 - s.x) <= abs(g.x0 - s.x) else "R"
+            for h in new:
+                taken.add(id(h.g))
+                h.stems.append((s, side))
+                s.heads.append((h, side))
+            s.dir = d
+            s.small = False
+            added.extend(new)
+        if added:
+            self.heads = sorted(self.heads + added, key=lambda h: (h.x, h.y))
+            self._weak_hids = {id(h) for h in added}
 
     def _stems_through_stacked_heads(self, tol):
         """A cluster (seconds set either side of the stem) hides its stem: where
@@ -1764,6 +1975,7 @@ class Assembler:
         H, W = m.shape
         by_label = {}
         th, clipped = [], []
+        pairs = []          # two runs stacked on a stem: (thicknesses, gap, pitch)
         # rows where a run is sliced (the band cut, the image's edges): it is
         # thinner than its beam
         edges = list(self.cut_rows or []) + [0, H]
@@ -1797,6 +2009,10 @@ class Assembler:
             stacked.append((s, lbl, {k for k in map(label, runs) if k is not None}))
             for a, b in runs:
                 (clipped if any(a - 2 <= c <= b + 2 for c in edges) else th).append(b - a)
+            rs = sorted(runs)
+            for (a1, b1), (a2, b2) in zip(rs, rs[1:]):
+                if not any(a1 - 2 <= c <= b2 + 2 for c in edges):
+                    pairs.append((b1 - a1, b2 - a2, a2 - b1, a2 - a1))
         # A kneed beam (stems from both sides: a voice crossing the staves)
         # has, for each side's stems, the outermost beam on the far side:
         # when its beams don't touch, the two sides name different beams.
@@ -1843,6 +2059,17 @@ class Assembler:
             # beams read so lost notes when halved)
             beam_th = max(0.4 * il, (beam_th - 0.25 * il) / 2)
         self.beam_th = beam_th
+        # the beams' pitch (one beam and the gap to the next) where beams
+        # stand apart on a stem: a run of k beams merged is one beam and
+        # k - 1 pitches. Engraved, the gap is half a beam (pitch 1.5 beams);
+        # the network's beams are often fatter and their gaps thinner, and
+        # three merged then counted two. Never more than 1.5 beams: wider
+        # gaps don't merge. Regression: OLiMPiC dev, a nonuplet of 32nds
+        # (pitch 1.08 beams) read as 16ths where its three beams merged
+        ps = [p for t1, t2, g, p in pairs
+              if 0.7 * beam_th <= t1 <= 1.3 * beam_th and 0.7 * beam_th <= t2 <= 1.3 * beam_th and 0 < g <= beam_th]
+        self.beam_pitch = (min(1.5 * beam_th, max(beam_th + 1.0, float(np.median(ps)))) if len(ps) >= 3
+                           else 1.5 * beam_th)
         # one beam group is one voice: two of its stems never share a column. Two
         # beams that touch (crowded staves) are split by stem direction.
         split = {}
@@ -2012,7 +2239,7 @@ class Assembler:
                 y += 1
         return runs
 
-    def _stem_stack(self, lab, s):
+    def _stem_stack(self, lab, s, reach=False):
         """The beams stacked on a stem's free end, measured on its column:
         the run that touches the end (it may end on the outer or on an inner
         beam of the stack: engravers stop inner stems anywhere in it) and the
@@ -2047,7 +2274,15 @@ class Assembler:
         else:
             touch = [k for k, (a, b) in enumerate(runs) if a <= hi and b >= lo and a <= ye - dip]
         if not touch:
-            return None
+            k = None if reach else self._beam_beyond(lab, s, runs, hw)
+            if k is None:
+                return None
+            # the stem the net drew short of its beam reaches it
+            if s.dir == "up":
+                s.y0 = min(s.y0, (runs[k][0] + runs[k][1]) / 2)
+            else:
+                s.y1 = max(s.y1, (runs[k][0] + runs[k][1]) / 2)
+            return self._stem_stack(lab, s, reach=True)
         k0 = min(touch, key=lambda k: abs((runs[k][0] + runs[k][1]) / 2 - ye))
         gap = 0.45 * il
         H, W = lab.shape
@@ -2087,6 +2322,46 @@ class Assembler:
         stack = runs[a:b + 1]
         outer = stack[0] if s.dir == "up" else stack[-1]
         return stack, outer, ya, yb
+
+    def _beam_beyond(self, lab, s, runs, hw):
+        """Index of a beam run lying just beyond the stem's free end (at most
+        0.6 spaces past it) that stems of its direction end on, the stem
+        inside the beam's length: the net drew the stem short of its beam (a
+        thin stem fading by the beam). None if there is none. Regression:
+        OLiMPiC dev, sextuplet 16ths whose stems stopped 0.15-0.55 spaces
+        short of their beams: read as quarters, the groups split, no
+        sextuplet offered, the bars overfull and notes dropped."""
+        il = self.il
+        ye = s.end_y()
+        H, W = lab.shape
+        cx0, cx1 = int(max(0, s.x - hw)), int(min(W, s.x + hw + 1))
+
+        def label(k):
+            v = lab[runs[k][0]:runs[k][1], cx0:cx1]
+            v = v[v > 0]
+            return int(np.bincount(v).argmax()) if v.size else None
+
+        def ours(k):
+            # the run, or one stacked beyond it (the outer beam the other
+            # stems end on), a beam of this direction's stems over this column
+            step = -1 if s.dir == "up" else 1
+            while True:
+                lbl = label(k)
+                x0, x1 = self._beam_span.get(lbl, (0, 0))
+                if s.dir in self._touch_dirs.get(lbl, set()) and x0 - 0.3 * il <= s.x <= x1 + 0.3 * il:
+                    return True
+                n = k + step
+                if not (0 <= n < len(runs)) or (runs[n][0] - runs[k][1] if step > 0 else runs[k][0] - runs[n][1]) > 0.45 * il:
+                    return False
+                k = n
+        best = None
+        for k, (a, b) in enumerate(runs):
+            g = (ye - b) if s.dir == "up" else (a - ye)
+            if not (-0.1 * il < g <= 0.6 * il) or b - a < 0.3 * il or not ours(k):
+                continue
+            if best is None or g < best[0]:
+                best = (g, k)
+        return best[1] if best else None
 
     def _stem_touch(self, lab, s):
         """Label of the beam run the stem's free end touches (or None)."""
@@ -2142,7 +2417,7 @@ class Assembler:
         runs = self._stack_runs(lab, s, xa, xb)
         if not runs:
             return 0
-        gap = 0.5 * beam_th
+        gap = getattr(self, "beam_pitch", 1.5 * beam_th) - beam_th
         # a thin run stacked on a full beam that runs on past the group's end
         # stem is a slur or tie arriving on the beam, read as beam where it
         # touches it (a beam ends at its end stems; a beam thinned by the
@@ -3141,6 +3416,11 @@ class Assembler:
             not state.get("time") or bool(state.get("meter_inferred") and not state.get("meter_settled")))
         unsure = bool(state.get("meter_unsure")) or any(m.ts_unsure is not None for m in measures)
         self._meter_search = meter_open or unsure
+        # unmarked triplets the bars' arithmetic asks for (_arith_triplets)
+        # wait for the meter: while one is sought they make a shorter meter
+        # cheap (a 4/4 bar of quarters read as 3/4 with three of them
+        # triplets); a printed meter has them from the start
+        self._arith_ok = not self._meter_search
         for mi, m in enumerate(measures):
             self._solve_measure(m, mi, len(measures), res)
         # no time signature read in this system and none known (or only one
@@ -3157,6 +3437,10 @@ class Assembler:
             res.time_inferred = True
         res.meter_open = self.meter_open
         self._settle_meters(measures, res)
+        if not self._arith_ok:
+            self._arith_ok = True
+            self._solve_again_with_arith(measures, res)
+        self._drop_dear_weak_heads(measures, res)
         self._meter_search = False
         # graces: attach to principals; MusicXML beam tags per beam group
         for m in measures:
@@ -3354,6 +3638,47 @@ class Assembler:
             learn(t)
         if measures and measures[0].cur_time:
             res.time = tuple(measures[0].cur_time)
+
+    def _drop_dear_weak_heads(self, measures, res):
+        """A bar with notes from heads the net was unsure of
+        (_weak_heads_on_bare_stems) is solved again without them, and keeps
+        that reading where it is no dearer: an unsure head that is a note of
+        the bar makes it cheaper (without it a voice runs short), one that
+        is not makes it dearer. Regression: OLiMPiC dev, an unsure head at a
+        stem beside a grace note took a beat of its own and the bar was read
+        with its voices swapped (cost 1.5 -> 9.7)."""
+        weak = getattr(self, "_weak_hids", None)
+        if not weak:
+            return
+        for mi, m in enumerate(measures):
+            if m.cost is None or getattr(m, "solve_ctx", None) is None:
+                continue
+            out = {id(e) for e in m.all_events
+                   if e.kind == "chord" and e.notes and all(id(n.gid) in weak for n in e.notes)}
+            if not out:
+                continue
+            kept = _bar_state(m)
+            m.events = [e for e in m.all_events if id(e) not in out]
+            self._solve_measure(m, mi, len(measures), res)
+            if m.cost is not None and m.cost <= kept[0]["cost"]:
+                m.all_events = [e for e in m.all_events if id(e) not in out]
+            else:
+                _bar_restore(m, kept)
+
+    def _solve_again_with_arith(self, measures, res):
+        """Once the meter is settled, the bars that could read cheaper with
+        the unmarked triplets their arithmetic asks for (each costs utup_3:
+        a bar costing no more cannot) are solved again with them offered;
+        a bar keeps its reading unless the new one is cheaper."""
+        floor = _costs.weights().get("utup_3", 0.0)
+        for mi, m in enumerate(measures):
+            if m.cost is None or m.cost <= floor or not m.nominal or getattr(m, "solve_ctx", None) is None:
+                continue
+            kept = _bar_state(m)
+            m.events = list(m.all_events)
+            self._solve_measure(m, mi, len(measures), res)
+            if not m.cost < kept[0]["cost"]:
+                _bar_restore(m, kept)
 
     def _solve_span(self, measures, span, res, t):
         """Solve bars `span` in meter t (None: free); their total cost."""
@@ -4506,26 +4831,26 @@ class Assembler:
         weak_digits = getattr(self, "_weak_digits", [])
         digits += weak_digits
         cand = []
-        taken = set()
+        pre = []
         for b, es in bg.items():
             if len(es) < 2 or len({e.chain for e in es}) > 1:
                 continue
             es = sorted(es, key=lambda e: e.x)
             ws = [c.written for e in es for c in e.cands[:1]]
-            u = min(ws)
-            tot = sum(ws)
+            pre.append((b, es, min(ws), sum(ws)))
+        # a rest of the voice just before or after a group can be part of an
+        # unmarked triplet (8th rest + two beamed 8ths): the rests go to the
+        # groups all at once (_group_rests)
+        rest_of = self._group_rests(pre, evs, gid_of)
+        for b, es, u, tot in pre:
             units = tot / u
             extra = 0.0
-            if units.denominator == 1 and int(units) % 3:
-                # a rest of the voice just before or after the group can be
-                # part of an unmarked triplet (8th rest + two beamed 8ths)
-                r = self._group_rest(es, evs, gid_of, u, tot)
-                if r is not None and id(r) not in taken:
-                    taken.add(id(r))
-                    es = sorted(es + [r], key=lambda e: e.x)
-                    tot += r.cands[0].written
-                    units = tot / u
-                    extra = 0.5
+            r = rest_of.get(b)
+            if r is not None:
+                es = sorted(es + [r], key=lambda e: e.x)
+                tot += r.cands[0].written
+                units = tot / u
+                extra = 0.5
             if units.denominator == 1 and int(units) % 3 and not extra:
                 # a triplet inside the group: three equal values ending (or
                 # starting) a group of longer ones, as an 8th and three
@@ -4594,6 +4919,9 @@ class Assembler:
                 self._utup_seen = True
                 for e in es:
                     gid_of[id(e)] = gkey
+        self._tuplet_column_mates(evs, gid_of, groups)
+        if ts and not compound and getattr(self, "_arith_ok", True):
+            self._arith_triplets(evs, gid_of, groups, F(ts))
         w = _costs.weights()
         for i, e in enumerate(evs):
             cands = [(rhythm.ticks(c.written), c.cost) for c in e.cands]
@@ -4611,6 +4939,134 @@ class Assembler:
                                      x_alt=self._pushed_x(e, evs), cfeat=cfeat, drop_feat=dfeat))
         return sev, groups
 
+    def _tuplet_column_mates(self, evs, gid_of, groups):
+        """Another voice's notes in the columns of a tuplet group's notes, of
+        the same written values one for one, consecutive in their voice (a
+        beam group of theirs wholly among them), join the group: the same
+        rhythm, the number written once (both hands in octaves, two voices
+        on a staff). Regression: OLiMPiC dev, quarter and quarter-8th
+        triplets numbered on one staff or voice, the other's read straight,
+        its notes dropped."""
+        il = self.il
+        free = {}
+        for e in evs:
+            if e.kind == "chord" and e.cands and id(e) not in gid_of and not getattr(e, "grace", False):
+                free.setdefault(e.chain, []).append(e)
+        for es in free.values():
+            es.sort(key=lambda e: e.x)
+        for g, opts in list(groups.items()):
+            if not any(o.tuplet is not None for o in opts):
+                continue
+            mem = sorted((e for e in evs if gid_of.get(id(e)) == g and e.kind == "chord" and e.cands),
+                         key=lambda e: e.x)
+            if len(mem) < 2:
+                continue
+            chs = {e.chain for e in evs if gid_of.get(id(e)) == g}
+            for ch, es in free.items():
+                if ch in chs or len(es) < len(mem):
+                    continue
+                mates = []
+                for e in mem:
+                    o = min(es, key=lambda o: abs(o.x - e.x))
+                    if abs(o.x - e.x) > 0.5 * il or o.cands[0].written != e.cands[0].written:
+                        break
+                    mates.append(o)
+                if len(mates) < len(mem) or len({id(o) for o in mates}) < len(mates):
+                    continue
+                k0 = es.index(mates[0])
+                if es[k0:k0 + len(mates)] != mates:
+                    continue
+                ids = {id(o) for o in mates}
+                if any(o.beam_group is not None and id(o2) not in ids
+                       for o in mates for o2 in evs if o2.beam_group == o.beam_group and o2.beam_group is not None):
+                    continue
+                for o in mates:
+                    gid_of[id(o)] = g
+                es[k0:k0 + len(mates)] = []
+
+    def _arith_triplets(self, evs, gid_of, groups, ts):
+        """Unmarked triplets outside beam groups where the bar's arithmetic
+        needs them: in a voice chain longer than the bar (after its tuplet
+        groups' shortest readings), runs of two or three ungrouped events
+        whose written values make three units (three flagged 8ths, three
+        quarters, a quarter and an 8th; a rest may be one), each starting on
+        a beat, become groups that may read 2:3 (utup_3): as many as take up
+        the excess (or most of it), the most tightly spaced runs first (a
+        triplet's notes stand closer than straight ones of their value). At
+        most half a bar of excess: a longer one is no misread triplet (two
+        voices in one chain), and no black head without its stem (its own
+        value is the doubt). Regression: OLiMPiC dev, triplet 8ths with
+        flags and quarter triplets whose bracket went unread, the bars
+        overfull and notes dropped."""
+        import statistics
+        by = {}
+        for e in evs:
+            if e.cands and not getattr(e, "grace", False):
+                by.setdefault(e.chain, []).append(e)
+        # 16ths to quarters: half-note triplets are rare, and three halves
+        # are what a bar of quarters seen hollow reads (the meter search
+        # would take them for triplets in a shorter meter)
+        units = (F(1, 4), F(1, 2), F(1))
+        rmin = {g: min(o.ratio for o in opts) for g, opts in groups.items()}
+        for ch, es in by.items():
+            es.sort(key=lambda e: e.x)
+            ws = [e.cands[0].written for e in es]
+            rat = [rmin.get(gid_of.get(id(e)), F(1)) for e in es]
+            need = sum(w * r for w, r in zip(ws, rat)) - ts
+            if need <= 0 or need > ts / 2:
+                continue
+            # the straight spacing of each written value in the chain
+            gaps = {}
+            for k in range(len(es) - 1):
+                gaps.setdefault(ws[k], []).append(es[k + 1].x - es[k].x)
+            ref = {w: statistics.median(g) for w, g in gaps.items()}
+
+            def window(i, n):
+                win = es[i:i + n]
+                if len(win) < n or any(id(x) in gid_of for x in win) or all(x.kind == "rest" for x in win):
+                    return None
+                if any(x.kind == "chord" and x.head == "black" and not (x.stem in ("up", "down") and x.stem_y)
+                       for x in win):
+                    return None                    # a black head whose stem went unseen: its value is the doubt
+                u = min(ws[i:i + n])
+                if u not in units or sum(ws[i:i + n]) != 3 * u or u > need:
+                    return None
+                # the space after each of its events, against their values' usual one
+                comp = statistics.mean((es[k + 1].x - es[k].x) / max(1e-6, ref.get(ws[k], 1.0))
+                                       for k in range(i, min(i + n, len(es) - 1)))
+                return u, comp
+            # over the chain left to right: (onset, excess taken) -> (spacing score, windows)
+            dp = {(F(0), F(0)): (0.0, ())}
+            for i in range(len(es)):
+                nd = {}
+
+                def put(key, val):
+                    if key[1] <= need and (key not in nd or val[0] < nd[key][0]):
+                        nd[key] = val
+                for (t, red), (sc, wins) in dp.items():
+                    if wins and wins[-1][0] + wins[-1][1] > i:
+                        put((t, red), (sc, wins))          # inside a window taken
+                        continue
+                    put((t + ws[i] * rat[i], red), (sc, wins))
+                    for n in (3, 2):
+                        wv = window(i, n)
+                        if wv is not None and t % min(2 * wv[0], F(1)) == 0:
+                            u, comp = wv
+                            # onset after the window: the step at i adds it whole
+                            put((t + 2 * u, red + u), (sc + comp, wins + ((i, n),)))
+                dp = nd
+            if not dp:
+                continue
+            (_, red), (_, wins) = max(dp.items(), key=lambda kv: (kv[0][1], -kv[1][0]))
+            for i, n in wins:
+                gkey = ("a", ch, i)
+                win = es[i:i + n]
+                groups[gkey] = [rhythm.GroupOpt(1, None, 0.0),
+                                rhythm.GroupOpt(F(2, 3), triplet_ratio(win), feat={"utup_3": 1})]
+                for x in win:
+                    gid_of[id(x)] = gkey
+                self._utup_seen = True
+
     @staticmethod
     def _sub_triplet(es):
         """The three events of equal written value that end (or start) beam
@@ -4625,27 +5081,74 @@ class Assembler:
             return es[:3]
         return None
 
-    def _group_rest(self, es, evs, gid_of, u, tot):
-        """The rest of the group's voice right before (or after) a beam group
-        whose units are no multiple of 3 when adding it makes them one."""
+    def _group_rests(self, groups, evs, gid_of):
+        """{group key: rest} for beam groups [(key, events by x, unit, total
+        written)] whose units are no multiple of 3: the rest of the group's
+        voice right before or after it that makes them one. Each rest joins
+        one group, the rests of a voice given out together: as many groups
+        as can get one, then fewest rests from past the usual reach, then
+        the rest before a group rather than after it (a tuplet's rest is
+        mostly its first: a beam group that needs none leaves its rest to
+        the group before, which then took it from the next; OLiMPiC dev),
+        then the nearest. A rest further than the usual reach (an accidental or a
+        wide beat before the group) joins only a group that gets no other
+        and is no triplet inside itself (_sub_triplet). Regression: OLiMPiC
+        dev, sextuplets of a 16th rest and five beamed 16ths, one group's
+        rest set apart: that group took the next group's rest, which then
+        read as a quintuplet, the bar overfull and notes dropped."""
         il = self.il
-        ch = es[0].chain
-        xs = [e.x for e in es]
-        reach = max(2.5 * il, 1.5 * (xs[-1] - xs[0]) / (len(xs) - 1))
-        voice = sorted((e for e in evs if e.chain == ch and not e.grace), key=lambda e: e.x)
-        i0, i1 = voice.index(es[0]), voice.index(es[-1])
-        for k, ok in ((i0 - 1, lambda r: 0 < es[0].x - r.x <= reach), (i1 + 1, lambda r: 0 < r.x - es[-1].x <= reach)):
-            if not (0 <= k < len(voice)):
+        opts, first = {}, {}
+        voices = {}
+        for b, es, u, tot in groups:
+            units = tot / u
+            if units.denominator != 1 or int(units) % 3 == 0:
                 continue
-            r = voice[k]
-            if (r.kind != "rest" or id(r) in gid_of or getattr(r, "measure_rest", False) or not r.cands
-                    or not ok(r)):
-                continue
-            w = r.cands[0].written
-            t = (tot + w) / u
-            if w >= u and t.denominator == 1 and int(t) % 3 == 0:
-                return r
-        return None
+            ch = es[0].chain
+            if ch not in voices:
+                voices[ch] = sorted((e for e in evs if e.chain == ch and not e.grace), key=lambda e: e.x)
+            voice = voices[ch]
+            sp = max(0.5 * il, (es[-1].x - es[0].x) / (len(es) - 1))
+            reach = max(2.5 * il, 1.5 * sp)
+            far = 0.0 if self._sub_triplet(es) is not None else max(4.0 * il, 2.5 * sp)
+            i0, i1 = voice.index(es[0]), voice.index(es[-1])
+            o = []
+            for k, dist, after in ((i0 - 1, lambda r: es[0].x - r.x, 0), (i1 + 1, lambda r: r.x - es[-1].x, 1)):
+                if not (0 <= k < len(voice)):
+                    continue
+                r = voice[k]
+                if r.kind != "rest" or id(r) in gid_of or getattr(r, "measure_rest", False) or not r.cands:
+                    continue
+                d = dist(r)
+                if not 0 < d <= max(reach, far):
+                    continue
+                w = r.cands[0].written
+                t = (tot + w) / u
+                if w >= u and t.denominator == 1 and int(t) % 3 == 0:
+                    o.append((r, d > reach, after, d / sp))
+            if o:
+                opts[b] = (ch, o)
+                first[b] = es[0].x
+        out = {}
+        # a rest can be wanted by the group before it and the one after it
+        # only: the groups of a voice in order, each state the rest the last
+        # one took
+        for ch in {c for c, _ in opts.values()}:
+            bs = sorted((b for b in opts if opts[b][0] == ch), key=lambda b: first[b])
+            dp = {None: ((0, 0, 0, 0.0), ())}
+            for b in bs:
+                nd = {}
+                for prev, (sc, asg) in dp.items():
+                    for r, is_far, after, d in [(None, False, 0, 0.0)] + opts[b][1]:
+                        if r is not None and id(r) == prev:
+                            continue
+                        s2 = (sc[0] + (r is not None), sc[1] - is_far, sc[2] - after, sc[3] - d)
+                        key = None if r is None else id(r)
+                        if key not in nd or s2 > nd[key][0]:
+                            nd[key] = (s2, asg + ((b, r),))
+                dp = nd
+            _, asg = max(dp.values(), key=lambda t: t[0])
+            out.update({b: r for b, r in asg if r is not None})
+        return out
 
     def _digit_over(self, es, digits, units=None):
         """The first digit-sized glyph centred over the group, past the beam

@@ -145,8 +145,9 @@ editor. If your scans are clean, try it too.
 
 ## Training
 
-The network learned only from music that a program made up and drew, so nothing
-was labelled by hand. The code is in [train/](train/README.md). It trains in
+The network learned only from music that a program drew: made-up music, plus
+excerpts of public-domain and openly licensed scores, so nothing was labelled by
+hand. The code is in [train/](train/README.md). It trains in
 PyTorch (`pip install ".[train]"`); the reader runs an ONNX copy of the same
 weights, made with `python train/export_onnx.py` (it checks that both read
 alike). A test fails when `models/reader.onnx` was not made from
@@ -159,7 +160,7 @@ alike). A test fails when `models/reader.onnx` was not made from
 
 ## License
 
-[MIT](LICENSE), for the code and the model. About 15% of the training music came
+[MIT](LICENSE), for the code and the model. Part of the training music came
 from the corpus of [music21](https://github.com/cuthbertLab/music21), where some
 encodings restrict commercial use. That music is not included here; see
 [train/README.md](train/README.md#where-the-training-music-came-from).

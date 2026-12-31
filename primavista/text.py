@@ -359,8 +359,11 @@ def decode(kind, lp):
             return t, c, alts
         # a word (cresc., dim., sempre ...): kept when it reads clearly better
         # than every marking
-        if t and re.search(r"[a-z]{3}", t) and scores[t] + 2.0 < scores[best]:
-            return lexical(lp, t), c, [(best, float(math.exp(-scores[best])))]
+        if t and scores[t] + 2.0 < scores[best]:
+            w = lexical(lp, t)
+            # a term of music read clearly (m.d., L.H., dim) is kept however short
+            if re.search(r"[a-z]{3}", t) or w in _TERM_FORMS:
+                return w, c, [(best, float(math.exp(-scores[best])))]
         return best, float(math.exp(-scores[best])), alts
     if kind in ("tempo_text", "text_other") and t:
         t = lexical(lp, t)
@@ -408,7 +411,20 @@ un peu en dehors|energico|Langsam|Theme|segno|Ballad|Pizz.|Tempo primo|meno|sott
 Allegro molto|All|Poco meno mosso|Strophe|grazioso|ad libitum|FIN|sempre staccato|più mosso|dim. e rall.|
 non legato|div.|poco rallent.|piano|Mouv|Un peu retenu|segue|allarg.|Coro|Intro.|L'istesso tempo|agitato|
 Accel.|Sostenuto|Allegro assai|très doux|etc.|Retenu"""
-TERMS = sorted(set(BASE_TERMS) | {t.strip() for t in MINED_TERMS.replace("\n", "").split("|") if t.strip()})
+# ... the hands (m.d. / m.g. / m.s., L.H. / R.H., as printed) and the words of
+# directions printed in at least 2 of the 542 OpenScore Lieder scores outside
+# the evaluation pool and the benchmarks' works (editorial notes left out)
+LIEDER_TERMS = """m.d.|m.g.|m.s.|M.D.|M.G.|M.S.|m. d.|m. g.|m. s.|M. D.|M. G.|L.H.|R.H.|l.H.|r.H.|l. H.|r. H.|
+L. H.|R. H.|Ziemlich langsam|Sans lenteur|Nicht zu langsam|poco string.|Plus lent|sans presser|
+etwas zurückhaltend|zart|col Ped.|poco riten.|Munter|Etwas geschwind|Im Tempo|Innig|trem.|molto riten.|
+Gemächlich|etwas bewegter|un peu plus lent|Leidenschaftlich|Allegretto con grazia|accel. e cresc.|à volonté|
+à l'aise|zurückhaltend|leise|rit. dim.|Nicht schnell|Mässig geschwind|Geschwind|stark|Ziemlich rasch|vibrato|
+legatissimo|string.|Etwas lebhafter|Lieblich|Nicht zu geschwind|Etwas langsamer|sehr breit|Schnell|sehr zart|
+veloce|Sehr schnell|Langsamer|sehr zurückhaltend|kräftig|getragen|animez un peu|Un poco più mosso|en retenant|
+Pas vite|Très dim.|Assez lent|Sehr langsam und ausdrucksvoll|Ziemlich schnell|dolce espress.|sans rigueur|
+Vite|Plus vite|Un peu plus animé|animando|sans hâte|avec tendresse|suivez|Assez lentement|Très vite"""
+TERMS = sorted(set(BASE_TERMS) | {t.strip() for src in (MINED_TERMS, LIEDER_TERMS)
+                                  for t in src.replace("\n", "").split("|") if t.strip()})
 _TERM_FORMS = sorted({f for t in TERMS for f in (t, t[:1].upper() + t[1:], t.lower())
                       if all(c in CHAR_INDEX for c in f)})
 LEXICON_MARGIN = 4.0      # nats a word of music may be less likely than the reading

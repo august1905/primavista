@@ -18,6 +18,10 @@ are right but whose timing is wrong is classified:
   model      it can, at a higher cost than the reading taken (the costs)
   search     it can, at a lower cost (the search missed it)
 
+Bars whose read notes miss some of the truth's (none extra) while the
+solver's input held them all ("notes: dropped by the solver") are
+classified the same way: why the solver could not keep them.
+
 with flags: read longer (overfull) or shorter than the truth's bar, read
 without a time signature, tuplets in the truth's bar, and for a reading
 longer than its time signature whether one that fits was there and right.
@@ -229,7 +233,12 @@ def one(job):
                                            bar_notes(P[pj], with_info=True)])
         m = res.measures[P[pj]["index"]] if same else None
         r, li = {}, None
-        if m is not None and not b["missing"] and not b["extra_notes"]:
+        if m is not None and b["missing"] and not b["extra_notes"]:
+            # notes the solver dropped: all of the truth's pitches were in its input
+            sin = Counter(n.midi for e in ((getattr(m, "solve_ctx", None) or {}).get("solvable") or [])
+                          if e.kind == "chord" for n in e.notes)
+            b["dropped"] = not (tp - sin)
+        if m is not None and not b["extra_notes"] and (not b["missing"] or b.get("dropped")):
             # the timing of bars whose pitches are right (fewer readings than
             # on generated lines: dense piano bars are slow to search)
             try:
@@ -249,6 +258,8 @@ def one(job):
                 prim = "output"
             elif b["missing"] and b["extra_notes"]:
                 prim = "notes: wrong pitch"
+            elif b["missing"] and b.get("dropped"):
+                prim = "notes: dropped by the solver"
             elif b["missing"]:
                 prim = "notes: missing"
             elif b["extra_notes"]:
@@ -260,6 +271,22 @@ def one(job):
             b["primary"] = prim
         rec["bars"].append(b)
     return rec, lists
+
+
+def _timing_table(out, title, tim):
+    out(f"\n== {title}: {len(tim)}")
+    out("  class / why                                  all  overfull  short  no-meter  truth tuplet")
+    rows = Counter()
+    for b in tim:
+        key = b.get("timing", "?") + ((" (" + b["why"] + ")") if b.get("why") else "")
+        rows[key] += 1
+    for key, v in rows.most_common():
+        sel = [b for b in tim if b.get("timing", "?") + ((" (" + b["why"] + ")") if b.get("why") else "") == key]
+        ov = sum(1 for b in sel if b.get("plen", 0) > b["tlen"] + 1e-3)
+        sh = sum(1 for b in sel if b.get("plen", 0) < b["tlen"] - 1e-3)
+        nm = sum(1 for b in sel if b.get("meter") == "none")
+        tu = sum(1 for b in sel if b.get("tuplet"))
+        out(f"  {key:44} {v:5} {ov:9} {sh:6} {nm:9} {tu:13}")
 
 
 def report(recs, out=print):
@@ -285,20 +312,10 @@ def report(recs, out=print):
     out("\n== first wrong step of each wrong bar (barlines > notes > timing)")
     for k, v in Counter(b.get("primary") for b in wrong).most_common():
         out(f"  {k:28} {v:6}  {v / max(1, len(wrong)):.3f}")
+    for title, sel in (("timing-wrong bars (pitches right)", "timing"),
+                       ("bars whose notes the solver dropped (their timing, forced to the truth's)", "notes: dropped")):
+        _timing_table(out, title, [b for b in wrong if str(b.get("primary", "")).startswith(sel)])
     tim = [b for b in wrong if str(b.get("primary", "")).startswith("timing")]
-    out(f"\n== timing-wrong bars (pitches right): {len(tim)}")
-    out("  class / why                                  all  overfull  short  no-meter  truth tuplet")
-    rows = Counter()
-    for b in tim:
-        key = b.get("timing", "?") + ((" (" + b["why"] + ")") if b.get("why") else "")
-        rows[key] += 1
-    for key, v in rows.most_common():
-        sel = [b for b in tim if b.get("timing", "?") + ((" (" + b["why"] + ")") if b.get("why") else "") == key]
-        ov = sum(1 for b in sel if b.get("plen", 0) > b["tlen"] + 1e-3)
-        sh = sum(1 for b in sel if b.get("plen", 0) < b["tlen"] - 1e-3)
-        nm = sum(1 for b in sel if b.get("meter") == "none")
-        tu = sum(1 for b in sel if b.get("tuplet"))
-        out(f"  {key:44} {v:5} {ov:9} {sh:6} {nm:9} {tu:13}")
     first = [b for b in tim if b.get("pi") == 0]
     out(f"  first bar of the system: {len(first)} (read shorter than the truth's, as a pickup: "
         f"{sum(1 for b in first if b.get('plen', 0) < b['tlen'] - 1e-3)}); all bars read shorter / longer than "

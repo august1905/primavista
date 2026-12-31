@@ -288,6 +288,76 @@ def test_grace_notes():
     assert [n[0] for n in main] == [0, 1, 2]
 
 
+_RUN_GRACES = {"fifths": 0, "time": (4, 4), "measures": [
+    {"voices": [(1, "gs:D5/8 C5/8 E5/8 F5/8 G5/8 g:A5/8 G5/8 E5/8 D5/8 C5/8"), (2, "C3/4 E3/4 G3/4 C3/4")]}]}
+_RUN = {"fifths": 0, "time": (4, 4), "measures": [
+    {"voices": [(1, "C5/8 E5/8 F5/8 G5/8 B5/8 G5/8 E5/8 C5/8"), (2, "C3/4 E3/4 G3/4 C3/4")]}]}
+
+
+def _small_head_engraving(spec, scale, score=1.0):
+    """The engraving with every notehead `scale` times its size (graces too)
+    and every third ordinary head called small with `score`, as the network
+    calls the heads of an engraving whose heads are small for its spacing."""
+    d = toy.engrave(_spec(spec))
+    k = 0
+    for g in d.glyphs:
+        if g.cls.startswith("notehead_"):
+            g.w, g.h = g.w * scale, g.h * scale
+            if g.cls in ("notehead_black", "notehead_half"):
+                if k % 3 == 1:
+                    g.cls = g.cls.replace("notehead_", "notehead_small_")
+                    g.score = score
+                k += 1
+    return d
+
+
+@pytest.mark.parametrize("scale,score", [(1.0, 1.0), (0.8, 1.0), (0.8, 0.15)])
+def test_ordinary_heads_called_small_are_ordinary_heads(scale, score):
+    # also when the network is unsure of them (below the score floor)
+    d = _small_head_engraving(_RUN, scale, score)
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    assert not any(n[5] for n in _notes(res, 0))
+
+
+@pytest.mark.parametrize("scale,score", [(1.0, 1.0), (0.8, 1.0), (0.8, 0.15)])
+def test_graces_stay_graces_among_ordinary_heads_called_small(scale, score, monkeypatch):
+    # the graces (three quarters of the ordinary heads) stay graces; with the
+    # rule off, the ordinary heads called small are lost
+    d = _small_head_engraving(_RUN_GRACES, scale, score)
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    gr = [n for n in _notes(res, 0) if n[5]]
+    assert [(n[0], n[2]) for n in gr] == [(F(0), 74), (F(2), 81)]
+    monkeypatch.setattr(assemble, "SMALL_AS_NORMAL", 99.0)
+    res, _, _ = assemble.assemble(_small_head_engraving(_RUN_GRACES, scale, score))
+    assert len([n for n in _notes(res, 0) if not n[5]]) < 12
+
+
+def test_faint_graces_are_not_taken_for_ordinary_heads():
+    # a grace below the score floor is as uncertain as before: left out
+    d = toy.engrave(_spec(_RUN_GRACES))
+    for g in d.glyphs:
+        if g.cls == "notehead_small_black":
+            g.score = 0.15
+    res, _, _ = assemble.assemble(d)
+    notes = _notes(res, 0)
+    assert not any(n[5] for n in notes)
+    assert [n[2] for n in notes if n[3] == 1] == [72, 76, 77, 79, 79, 76, 74, 72]
+
+
+def test_a_faint_second_reading_beside_a_grace_is_not_a_note():
+    # the network may report a grace head twice: as a grace and, shifted by
+    # half a head, as a faint "small" head as big as the ordinary heads
+    d = toy.engrave(_spec(_RUN_GRACES))
+    il = float(np.median([g.h for g in d.glyphs if g.cls == "notehead_black"]))
+    hw = float(np.median([g.w for g in d.glyphs if g.cls == "notehead_black"]))
+    for g in [g for g in d.glyphs if g.cls == "notehead_small_black"]:
+        d.glyphs.append(detections.Glyph("notehead_small_black", g.cx - 0.6 * il, g.cy, hw, il, score=0.12))
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
 def test_ties_are_written_and_joined_on_reading(tmp_path):
     res, _, _ = _read(_spec("ties"))
     xml = str(tmp_path / "ties.musicxml")
@@ -365,6 +435,126 @@ def test_unmarked_triplet_with_a_rest():
         {"voices": [(1, "3n( r/8 D5/8 E5/8 ) F5/4"), (2, "3n( r/8 D3/8 E3/8 ) F3/4")]}]})
     res, truth, _ = _read(spec)
     _assert_exact(res, truth)
+
+
+def test_an_unmarked_triplet_takes_the_rest_before_it_rather_than_after():
+    """Two 16ths beamed, a 16th rest before and after them, both in reach
+    (the next group needing none: one of its 16ths read as an 8th): the
+    group takes the rest before it, as a tuplet's rest is mostly its first,
+    leaving the next group its own. Regression: OLiMPiC dev, sextuplet
+    halves (16th rest and two 16ths) whose group took the next one's rest,
+    nearer, and read the beat shifted."""
+    from types import SimpleNamespace as NS
+
+    def ev(x, kind="chord"):
+        return NS(kind=kind, cands=[NS(written=F(1, 4))], chain=0, x=x, grace=False, measure_rest=False)
+    r1, c1, c2, r2, c3, c4 = ev(1248, "rest"), ev(1334), ev(1406), ev(1474, "rest"), ev(1540), ev(1609)
+    c4.cands = [NS(written=F(1, 2))]
+    evs = [r1, c1, c2, r2, c3, c4]
+    a = NS(il=19.9, _sub_triplet=assemble.Assembler._sub_triplet)
+    groups = [(14, [c1, c2], F(1, 4), F(1, 2)), (11, [c3, c4], F(1, 4), F(3, 4))]
+    out = assemble.Assembler._group_rests(a, groups, evs, {})
+    assert out == {14: r1}
+
+
+def test_unmarked_sextuplet_rest_set_apart_stays_with_its_group():
+    """Sextuplets of a 16th rest and five beamed 16ths, unmarked, one group's
+    rest printed nearer the group before it (further from its own than the
+    usual reach): each group still gets its own rest. Before, that group
+    took the next group's rest, which then read as a quintuplet, the bar
+    overfull. Regression: OLiMPiC dev (notes dropped from such bars)."""
+    g = "6n( r/16 C5/16 D5/16 E5/16 F5/16 G5/16 )"
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, " ".join([g] * 4)), (2, "C3/4 D3/4 E3/4 F3/4")]}] * 2})
+    d = toy.engrave(spec)
+    ys = sorted(gl.cy for gl in d.glyphs if gl.cls.startswith("notehead"))
+    mid = (ys[0] + ys[-1]) / 2
+    heads = sorted(gl.cx for gl in d.glyphs if gl.cls.startswith("notehead") and gl.cy < mid)
+    rests = sorted((gl for gl in d.glyphs if gl.cls.startswith("rest") and gl.cy < mid), key=lambda gl: gl.cx)
+    sp = heads[2] - heads[1]
+    for r in rests[1::4]:                  # the rest of each bar's second group
+        r.cx -= 0.8 * sp
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
+def test_unbeamed_triplets_the_bar_needs_are_offered():
+    """Quarter triplets and quarter-8th triplets with no number or bracket
+    read (no beam to group them): the bar is a beat too long read straight,
+    so the tightly spaced runs that make three units are offered as
+    triplets. Before, the bars came out overfull, notes dropped.
+    Regression: OLiMPiC dev (bracketed quarter triplets, flagged triplet
+    8ths, their number unread)."""
+    for top in ("3n( C5/4 D5/4 E5/4 ) F5/4 G5/4", "F5/4 G5/4 3n( C5/4 D5/4 E5/4 )",
+                "3n( C5/4 D5/8 ) 3n( E5/4 F5/8 ) G5/2"):
+        spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+            {"voices": [(1, top), (2, "C3/2 D3/2")]}] * 2})
+        res, truth, _ = _read(spec)
+        _assert_exact(res, truth)
+
+
+def test_unmarked_triplets_the_arithmetic_asks_for_wait_for_the_meter(monkeypatch):
+    """No time signature printed, bars of four quarters, one with three of
+    them an unmarked triplet: the bars choose 4/4 and the triplet bar then
+    reads in it. The triplets a bar's arithmetic asks for are offered only
+    once the meter is settled: offered while one is sought, they make a
+    shorter meter cheap. Regression: OLiMPiC dev, 15 held-out systems read
+    worse, bars of quarters read as 3/4 with three of them triplets."""
+    during, settled = [], []
+    orig, settle = assemble.Assembler._arith_triplets, assemble.Assembler._settle_meters
+
+    def spy(self, *a, **k):
+        during.append(not settled)
+        return orig(self, *a, **k)
+
+    def spy_settle(self, *a, **k):
+        out = settle(self, *a, **k)
+        settled.append(True)
+        return out
+    monkeypatch.setattr(assemble.Assembler, "_arith_triplets", spy)
+    monkeypatch.setattr(assemble.Assembler, "_settle_meters", spy_settle)
+    spec = _spec({"fifths": 0, "time": (4, 4), "print_time": False, "measures": [
+        {"voices": [(1, "C5/4 D5/4 E5/4 F5/4"), (2, "C3/1")]},
+        {"voices": [(1, "3n( C5/4 D5/4 E5/4 ) F5/4 G5/4"), (2, "C3/1")]},
+        {"voices": [(1, "G5/4 F5/4 E5/4 D5/4"), (2, "C3/1")]}]})
+    res, truth, _ = _read(spec, state={})
+    assert during and not any(during)
+    assert res.time == (4, 4), res.log
+    _assert_exact(res, truth)
+
+
+def test_a_tuplet_number_written_once_groups_the_other_voice_in_its_columns():
+    """The same triplet rhythm in two voices, its number on one: the other
+    voice's notes in the numbered notes' columns, of the same values, are
+    in the same tuplet (a voice entering late is not overfull read
+    straight, so the bar's arithmetic alone does not offer it). Before, the
+    unnumbered voice read straight. Regression: OLiMPiC dev (quarter-8th
+    triplets in octaves, numbered on the treble; quarter triplets in two
+    voices on a staff)."""
+    for voices in ([(1, "C5/2 3( D5/4 E5/8 ) F5/4"), (2, "s/2 3n( D3/4 E3/8 ) F3/4")],
+                   [(1, "C5/4+up D5/4+up 3( E5/4+up F5/4+up G5/4+up )"),
+                    (1, "s/2 3n( C4/4+down D4/4+down E4/4+down )"), (2, "C3/1")]):
+        spec = _spec({"fifths": 0, "time": (4, 4), "measures": [{"voices": voices}] * 2})
+        res, truth, _ = _read(spec)
+        _assert_exact(res, truth)
+
+
+def test_tuplet_column_mates_when_a_voice_has_no_free_notes_left():
+    """The other voice's notes all join the first tuplet group in their
+    columns: the next group finds no free note there (it raised on an
+    empty voice: OLiMPiC dev, a system failed to read)."""
+    from types import SimpleNamespace as NS
+    from primavista import rhythm
+
+    def ev(ch, x, w):
+        return NS(kind="chord", cands=[NS(written=F(w))], chain=ch, x=x, beam_group=None)
+    top = [ev(0, x, w) for x, w in ((100, 1), (160, F(1, 2)), (220, 1), (280, F(1, 2)))]
+    low = [ev(1, 100, 1), ev(1, 160, F(1, 2))]
+    opts = [rhythm.GroupOpt(F(2, 3), (3, 2), 0.0), rhythm.GroupOpt(1, None, 5.0)]
+    groups = {("t", 0): list(opts), ("t", 1): list(opts)}
+    gid_of = {id(e): ("t", k // 2) for k, e in enumerate(top)}
+    assemble.Assembler._tuplet_column_mates(NS(il=20.0), top + low, gid_of, groups)
+    assert [gid_of.get(id(e)) for e in low] == [("t", 0), ("t", 0)]
 
 
 def test_repeated_unmarked_triplets_set_the_inferred_meter():
@@ -1233,6 +1423,37 @@ def test_double_beams_merged_into_one_run_count_two():
     _assert_exact(res, d.truth)
 
 
+def test_three_beams_merged_count_three_where_the_gaps_are_thin():
+    """The mask's beams fat and their gaps thin (beam 13 px, gap 2): where a
+    group's three beams merge into one run three beams thick, the run is one
+    beam and two pitches (beam and gap) measured where the beams stand
+    apart, not two beams (counted with the engraved half-beam gap: the 32nds
+    read as 16ths, the bar overfull). Regression: OLiMPiC dev, a nonuplet of
+    32nds, beam pitch 1.08 beams."""
+    import cv2
+    run = "C5/32 D5/32 E5/32 F5/32 G5/32 F5/32 E5/32 D5/32"
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, run + " " + run), (2, "C3/4 D3/4")]}] * 2})
+    d0 = toy.engrave(spec)
+    bm = d0.masks["beam"]
+    on = (bm > (127 if bm.dtype == np.uint8 else 0.5)).astype(np.uint8)
+    fat = cv2.dilate(on, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 4)))
+    k5 = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5))
+    merged = cv2.erode(cv2.morphologyEx(fat, cv2.MORPH_CLOSE, k5), k5)
+    # the second group of each bar: its beams merged into one run
+    ys = [g.cy for g in d0.glyphs if g.cls.startswith("notehead")]
+    mid = (min(ys) + max(ys)) / 2
+    heads = sorted((g for g in d0.glyphs if g.cls.startswith("notehead") and g.cy < mid), key=lambda g: g.cx)
+    out = fat.copy()
+    for b in range(2):
+        grp = heads[16 * b + 8:16 * b + 16]
+        x0, x1 = int(grp[0].cx - d0.interline), int(grp[-1].cx + d0.interline)
+        out[:, x0:x1] = merged[:, x0:x1]
+    d = _engrave_with(spec, beam=out.astype(bm.dtype) * bm.max())
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
 def test_beams_sliced_by_the_cut_do_not_set_the_beam_thickness():
     """The band edge slices a bass staff of 16ths through its inner beam:
     each bass stem keeps half a beam. Those thin runs outnumber the treble's
@@ -1701,6 +1922,148 @@ def test_a_head_whose_stem_is_missed_under_a_beam_keeps_its_beams():
         e = next(e for m in res.measures for e in m.events if e.kind == "chord" and abs(e.x - x) < 0.5 * il
                  and e.staff == 1)
         assert e.stem == "up" and e.beam_group is not None
+
+
+def test_a_stem_drawn_short_of_its_beam_reaches_it():
+    """Stems the mask stops short of their beam (0.3-0.5 spaces: a thin
+    stem fading by the beam), in the middle of a sextuplet group and at its
+    end, on both staves: each stem reaches the beam just beyond it (one its
+    direction's stems end on, over its column) and its beams count. Before,
+    those notes read as quarters, the groups split (no sextuplet offered),
+    the bars overfull. Regression: OLiMPiC dev, sextuplet 16ths."""
+    six = "6n( C5/16 D5/16 E5/16 F5/16 G5/16 A5/16 )"
+    low = "6n( C3/16 D3/16 E3/16 F3/16 G3/16 A3/16 )"
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, six + " " + six), (2, low + " " + low)]}] * 2})
+    d0 = toy.engrave(spec)
+    il = d0.interline
+    stem = d0.masks["stem"].copy()
+    on = stem > (127 if stem.dtype == np.uint8 else 0.5)
+    bm = d0.masks["beam"]
+    bon = bm > (127 if bm.dtype == np.uint8 else 0.5)
+    heads = [g for g in d0.glyphs if g.cls == "notehead_black"]
+    mid = (min(g.cy for g in heads) + max(g.cy for g in heads)) / 2
+    for staff, k, short in ((0, 2, 0.3), (0, 11, 0.5), (1, 4, 0.4), (1, 17, 0.5)):
+        g = sorted((h for h in heads if (h.cy < mid) == (staff == 0)), key=lambda h: h.cx)[k]
+        c0 = int(g.cx - 0.8 * il)
+        x = c0 + int(np.argmax(on[int(g.cy - 4 * il):int(g.cy + 4 * il), c0:int(g.cx + 0.8 * il)].sum(0)))
+        x0, x1 = x - 2, x + 3
+        ys = np.nonzero(on[:, x0:x1].any(1))[0]
+        ys = ys[np.abs(ys - g.cy) < 5 * il]
+        by = np.nonzero(bon[:, x0:x1].any(1))[0]
+        by = by[np.abs(by - g.cy) < 6 * il]
+        if ys.max() - g.cy > g.cy - ys.min():           # down: the beams below
+            stem[int(by.min() - short * il):int(ys.max()) + 1, x0:x1] = 0
+        else:
+            stem[int(ys.min()):int(by.max() + short * il) + 1, x0:x1] = 0
+    d = _engrave_with(spec, stem=stem)
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+
+
+def test_a_chord_stem_the_mask_breaks_between_its_heads_is_one_stem():
+    """Chords whose stem the mask loses for most of an interline beside
+    the top head (the gap beside it) or between two heads a sixth apart
+    (no head beside the gap, the ink still there): the two stem pieces,
+    each with heads, are one stem, the chord one note. Before, the chord
+    was two (one per piece; here the bar's arithmetic still read it right,
+    on OLiMPiC dev the piece through the lower heads read as a quarter of
+    its own, the bar overfull, notes dropped: chords split in two, one stem
+    piece 0.65 to 0.7 interlines short of the next)."""
+    v1 = "[C4,E4,G4]/8+up [C4,E4,G4]/8+up [C4,A4]/4+up"
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, v1), (2, "C3/2")]}] * 2})
+    d0 = toy.engrave(spec)
+    il = d0.interline
+    stem = d0.masks["stem"].copy()
+    on = stem > (127 if stem.dtype == np.uint8 else 0.5)
+    heads = [g for g in d0.glyphs if g.cls.startswith("notehead")]
+    mid = (min(g.cy for g in heads) + max(g.cy for g in heads)) / 2
+    cols = []
+    for g in sorted((g for g in heads if g.cy < mid), key=lambda g: g.cx):
+        if cols and g.cx - cols[-1][0].cx < 0.5 * il:
+            cols[-1].append(g)
+        else:
+            cols.append([g])
+    cut = 0
+    for gs in cols:
+        gs.sort(key=lambda g: g.cy)
+        lo = gs[-1]
+        c0 = int(lo.cx)
+        x = c0 + int(np.argmax(on[int(lo.cy - 4 * il):int(lo.cy), c0:int(lo.cx + 1.0 * il)].sum(0)))
+        if len(gs) == 3:        # beside the top head
+            y0, y1 = gs[0].cy, gs[0].cy + 0.7 * il
+        else:                   # between the two heads, no head beside the gap
+            y0, y1 = gs[0].cy + 0.45 * il, gs[0].cy + 1.25 * il
+        stem[int(y0):int(y1) + 1, x - 2:x + 3] = 0
+        cut += 1
+    assert cut == 6
+    d = _engrave_with(spec, stem=stem)
+    res, _, a = assemble.assemble(d)
+    for gs in cols:
+        stems = {id(s) for g in gs for h in a.heads if abs(h.x - g.cx) < 2 and abs(h.y - g.cy) < 2 for s, _ in h.stems}
+        assert len(stems) == 1, [(round(g.cx), round(g.cy)) for g in gs]
+    _assert_exact(res, d.truth)
+
+
+def test_a_bare_stem_takes_the_head_the_net_was_unsure_of():
+    """Heads the net scored under its threshold (kept in Detections.weak)
+    at the free end of a stem with no head: an 8th of a beamed pair, a
+    quarter and a half (each on its own stem) and a chord's two heads.
+    Each stem takes its head (the chord's column both). Before, those
+    notes were missing. A weak head with no bare stem stays out.
+    Regression: OLiMPiC dev, bars whose notes never reached the solver."""
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "C5/8 D5/8 E5/4 [F4,A4]/4+up G4/4"), (2, "C3/2 E3/2")]}] * 2})
+    d = toy.engrave(spec)
+    il = d.interline
+    heads = sorted((g for g in d.glyphs if g.cls.startswith("notehead")), key=lambda g: (g.cx, g.cy))
+    top = min(g.cy for g in heads)
+    upper = [g for g in heads if g.cy < top + 6 * il]
+    cols = []
+    for g in upper:
+        if cols and abs(g.cx - cols[-1][0].cx) < 0.5 * il:
+            cols[-1].append(g)
+        else:
+            cols.append([g])
+    weak = cols[1] + cols[3] + cols[7]          # the D5 8th, the chord, the next bar's E5
+    for g in weak:
+        g.score = 0.4
+    d.glyphs = [g for g in d.glyphs if g not in weak]
+    # an unsure head where no stem is (a blot): stays out
+    blot = type(weak[0])("notehead_black", cols[2][0].cx + 2.5 * il, cols[2][0].cy - 3 * il, weak[0].w, weak[0].h, 0.4)
+    d.weak = weak + [blot]
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    assert not any(abs(h.x - blot.cx) < 1 and abs(h.y - blot.cy) < 1 for h in a.heads)
+
+
+def test_an_unsure_head_that_makes_its_bar_dearer_is_left_out():
+    """An unsure head (Detections.weak) at the end of a stray stem between
+    two quarters of a full 4/4 bar: taken, it is a fifth beat the bar has no
+    room for. The bar is solved again without it, and keeps that cheaper
+    reading; the unsure heads of the earlier test, notes of their bars,
+    stay. Regression: OLiMPiC dev, an unsure head at a stem beside a grace
+    note, the bar read with its voices swapped."""
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "C5/4 D5/4 E5/4 F5/4"), (2, "C3/1")]}] * 2})
+    d0 = toy.engrave(spec)
+    il = d0.interline
+    heads = sorted((g for g in d0.glyphs if g.cls == "notehead_black" and g.cy < d0.glyphs[0].cy + 8 * il),
+                   key=lambda g: g.cx)
+    e5, f5 = [g for g in heads if g.cx < heads[0].cx + 20 * il][2:4]
+    x = (e5.cx + f5.cx) / 2
+    stem = d0.masks["stem"].copy()
+    on = stem.max()
+    y0, y1 = int(e5.cy - 3.5 * il), int(e5.cy)
+    sx = int(x + 0.6 * il)
+    stem[y0:y1, sx - 1:sx + 1] = on
+    d = _engrave_with(spec, stem=stem)
+    stray = type(e5)("notehead_black", x, e5.cy, e5.w, e5.h, 0.4)
+    d.weak = [stray]
+    res, _, a = assemble.assemble(d)
+    _assert_exact(res, d.truth)
+    assert getattr(a, "_weak_hids", None), "the unsure head was not taken at the stray stem"
 
 
 def test_a_chord_stem_runs_on_across_an_octave_only_where_ink_shows_it():

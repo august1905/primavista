@@ -99,6 +99,20 @@ def test_joined_systems_are_valid(xsd, tmp_path):
     _valid(xsd, out)
 
 
+def test_joined_pedals_are_valid(xsd, tmp_path):
+    # releases the join adds (a "Ped." while the pedal is down, a pedal still
+    # down at the end) are valid too
+    paths = []
+    for k, (spec, over) in enumerate((([{"voices": [(1, "C5/4 D5/4 E5/4 F5/4"), (2, "ped C3/2 ped D3/2")]}], {}),
+                                      ([{"voices": [(1, "G5/4 A5/4 B5/2"), (2, "pedup C3/2 ped D3/2")]}],
+                                       {"print_time": False}))):
+        res, _ = TM._read(TM._spec(spec, **over))
+        paths.append(musicxml.write(res, str(tmp_path / f"p{k}.musicxml")))
+    out = tmp_path / "pedals.musicxml"
+    join.join(paths, str(out))
+    _valid(xsd, out)
+
+
 def test_a_read_page_is_valid(xsd, tmp_path):
     out = tmp_path / "page.musicxml"
     assert cli.main([str(PAGE), "-o", str(out)]) == 0

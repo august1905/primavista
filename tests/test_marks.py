@@ -284,3 +284,56 @@ def test_joined_slurs_are_paired(tmp_path):
     join.join([pa, pb], str(out))
     root = ET.parse(out).getroot()
     assert sorted(_slur_pairs(root)) == [((0, 72), (0, 74))]
+
+
+def _pedals_in_file_order(root):
+    return [(p.get("type"), d.findtext("staff")) for m in root.iter("measure") for d in m.findall("direction")
+            for p in d.iter("pedal")]
+
+
+def _rebuilt_pedals(root):
+    """The pedals a reader rebuilds from the file's order (music21: a
+    release with no pedal down is lost, a pedal never released too)."""
+    down, whole = 0, 0
+    for t, _ in _pedals_in_file_order(root):
+        if t == "start":
+            down += 1
+        elif t == "stop" and down:
+            down -= 1
+            whole += 1
+    return whole
+
+
+def test_a_release_after_its_staffs_last_note_comes_after_its_ped(tmp_path):
+    # the star stands after the bass's last note, before a treble note:
+    # written among the treble's notes it would come before the "Ped." in
+    # the file (the treble is written first) and the pedal would be lost
+    res, _ = _read(_spec([{"voices": [(1, "C5/4 D5/4 E5/4 pedup F5/4"), (2, "ped C3/2 D3/2")]}]))
+    _, root = _xml(res, tmp_path)
+    assert _pedals_in_file_order(root) == [("start", "2"), ("stop", "2")]
+    assert _rebuilt_pedals(root) == 1
+
+
+def test_joined_pedals_are_whole(tmp_path):
+    from primavista import join
+    # system a: two "Ped." with no star between (the star not read); system
+    # b: the star ending a's pedal, then a "Ped." running to the end
+    a = _spec([{"voices": [(1, "C5/4 D5/4 E5/4 F5/4"), (2, "ped C3/2 ped D3/2")]}])
+    b = _spec([{"voices": [(1, "G5/4 A5/4 B5/2"), (2, "pedup C3/2 ped D3/2")]}], print_time=False)
+    pa, _ = _xml(_read(a)[0], tmp_path, "a.musicxml")
+    pb, _ = _xml(_read(b)[0], tmp_path, "b.musicxml")
+    out = tmp_path / "all.musicxml"
+    join.join([pa, pb], str(out))
+    root = ET.parse(out).getroot()
+    assert [t for t, _ in _pedals_in_file_order(root)] == ["start", "stop", "start", "stop", "start", "stop"]
+    assert _rebuilt_pedals(root) == 3
+    assert all(st == "2" for _, st in _pedals_in_file_order(root))
+    # the release added for the second "Ped." of a stands right before it
+    m0 = list(root.iter("measure"))[0]
+    kinds = [p.get("type") for d in m0.findall("direction") for p in d.iter("pedal")]
+    assert kinds == ["start", "stop", "start"]
+    # b alone: its star releases no pedal and is dropped
+    out_b = tmp_path / "b_alone.musicxml"
+    join.join([pb], str(out_b))
+    root_b = ET.parse(out_b).getroot()
+    assert [t for t, _ in _pedals_in_file_order(root_b)] == ["start", "stop"]

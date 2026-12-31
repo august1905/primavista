@@ -576,18 +576,18 @@ def test_a_pedal_sign_boxed_as_words_is_not_written():
 
 
 def test_the_reader_keeps_unsure_tuplet_numbers_apart():
-    """The network's tuplet numbers are decoded down to WEAK_TUPLET; those
-    under the model's own threshold go to Detections.weak, every other
-    glyph is as before."""
+    """The network's tuplet numbers are decoded down to WEAK_TUPLET and its
+    black and half heads down to WEAK_HEAD; those under the model's own
+    threshold go to Detections.weak, every other glyph is as before."""
     from types import SimpleNamespace
     from primavista import detections as _d, reader
-    model = SimpleNamespace(meta={"class_names": ["notehead_black", "tuplet_3", "tuplet_bracket"],
-                                  "thresholds": [0.4, 0.47, 0.35]})
-    assert reader._look_thresholds(model) == [0.4, reader.WEAK_TUPLET, 0.35]
-    gs = [_d.Glyph("notehead_black", 10, 10, 5, 5, 0.5), _d.Glyph("tuplet_3", 20, 5, 5, 5, 0.2),
-          _d.Glyph("tuplet_3", 40, 5, 5, 5, 0.6)]
+    model = SimpleNamespace(meta={"class_names": ["notehead_black", "tuplet_3", "tuplet_bracket", "rest_8th"],
+                                  "thresholds": [0.65, 0.47, 0.35, 0.4]})
+    assert reader._look_thresholds(model) == [reader.WEAK_HEAD, reader.WEAK_TUPLET, 0.35, 0.4]
+    gs = [_d.Glyph("notehead_black", 10, 10, 5, 5, 0.7), _d.Glyph("tuplet_3", 20, 5, 5, 5, 0.2),
+          _d.Glyph("tuplet_3", 40, 5, 5, 5, 0.6), _d.Glyph("notehead_black", 50, 10, 5, 5, 0.4)]
     dets = reader._split_weak(_d.Detections(None, list(gs), {}), model)
-    assert dets.glyphs == [gs[0], gs[2]] and dets.weak == [gs[1]]
+    assert dets.glyphs == [gs[0], gs[2]] and dets.weak == [gs[1], gs[3]]
 
 
 def test_the_mined_glossary_keeps_words_of_music_only():
@@ -647,3 +647,16 @@ def test_one_printed_text_read_twice_is_written_once():
     res, a = _placed(TWO_BARS, items)
     words = [d.text for m in res.measures for d in getattr(m, "directions", []) if d.kind == "words"]
     assert sorted(words) == ["dolce", "espress."]
+
+
+def test_a_hand_mark_boxed_as_a_dynamic_stays_words():
+    """"m.d." read clearly in a dynamic's box is the hand, not "mf"."""
+    n = text.N_OUT
+    seq = ["m", ".", "d", "."]
+    lp = np.full((2 * len(seq), n), -8.0, np.float32)
+    for t, ch in enumerate(seq):
+        lp[2 * t, text.CHAR_INDEX[ch]] = 0.0
+        lp[2 * t + 1, 0] = 0.0
+    assert text.decode("dynamic", lp)[0] == "m.d."
+    for t in ("m.d.", "M.G.", "L.H.", "Ziemlich langsam", "zart"):
+        assert text.music_word(t), t

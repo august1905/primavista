@@ -497,7 +497,14 @@ class _Marks:
                 self._direction(Direction("pedal", {"type": "start", "line": "no", "sign": "yes"}, staff, A,
                                           "before", "below", x=g.cx))
             else:
-                A = self._first_after(g.cx - 0.5 * il, staff) or self._first_after(g.cx - 0.5 * il)
+                # the release is written among its own staff's notes when it
+                # has any around it: a reader rebuilds a pedal from its marks
+                # in the file's order, and another staff's notes come before
+                # this staff's in each bar, so a release anchored to them
+                # would come before the "Ped." it ends
+                A = self._first_after(g.cx - 0.5 * il, staff)
+                if A is None and self._last_before(g.cx, staff) is None:
+                    A = self._first_after(g.cx - 0.5 * il)
                 if A is not None and self.meas_of.get(id(A)) is self._measure_at(g.cx):
                     self._direction(Direction("pedal", {"type": "stop", "line": "no", "sign": "yes"}, staff, A,
                                               "before", "below", x=g.cx))

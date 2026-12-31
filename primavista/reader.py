@@ -113,24 +113,40 @@ def _from_page(gray, system, expect, log=None):
 # only where the text reader reads the same number there surely
 # (assemble._weak_numbers). The other glyphs are the same as without them.
 WEAK_TUPLET = float(os.environ.get("PRIMAVISTA_WEAK_TUPLET") or 0.12)
+# Black and half noteheads likewise from WEAK_HEAD: the assembler takes one
+# only at the free end of a stem that has no head (assemble.
+# _weak_heads_on_bare_stems). On real scans the net scores heads lower than
+# on the rendered pages its thresholds were set on.
+WEAK_HEAD = float(os.environ.get("PRIMAVISTA_WEAK_HEAD") or 0.35)
+WEAK_HEADS = ("notehead_black", "notehead_half")
+
+
+def _weak_floor(name):
+    """The score from which a glyph of class name is kept apart as weak
+    (0: never)."""
+    if name.startswith("tuplet_") and name != "tuplet_bracket":
+        return WEAK_TUPLET
+    return WEAK_HEAD if name in WEAK_HEADS else 0.0
 
 
 def _weak_class(name):
-    return name.startswith("tuplet_") and name != "tuplet_bracket"
+    return _weak_floor(name) > 0
 
 
 def _look_thresholds(model):
     """The model's class thresholds with the tuplet numbers' lowered to
-    WEAK_TUPLET (None: the model's own; WEAK_TUPLET 0 turns this off)."""
+    WEAK_TUPLET and the heads' to WEAK_HEAD (None: the model's own; both 0
+    turn this off)."""
     meta = getattr(model, "meta", None) or {}
     names, thr = meta.get("class_names"), meta.get("thresholds")
-    if not WEAK_TUPLET or not names or not isinstance(thr, (list, tuple)) or len(thr) != len(names):
+    if (not WEAK_TUPLET and not WEAK_HEAD) or not names or not isinstance(thr, (list, tuple)) or len(thr) != len(names):
         return None
-    return [min(float(t), WEAK_TUPLET) if _weak_class(n) else float(t) for n, t in zip(names, thr)]
+    return [min(float(t), _weak_floor(n)) if _weak_class(n) else float(t) for n, t in zip(names, thr)]
 
 
 def _split_weak(dets, model):
-    """Move the tuplet numbers below the model's own threshold to dets.weak."""
+    """Move the tuplet numbers and heads below the model's own threshold to
+    dets.weak."""
     meta = getattr(model, "meta", None) or {}
     thr = dict(zip(meta.get("class_names") or [], meta.get("thresholds") or []))
     keep, weak = [], []

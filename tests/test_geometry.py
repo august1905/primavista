@@ -212,10 +212,9 @@ def test_a_straight_clean_page_is_left_exactly_as_it_was(monkeypatch):
     assert pg.boxes == old.boxes
 
 
-def _dashed_page(S=12.0, seed=0):
+def _dashed_page(S=12.0, seed=0, kinds=((None, None), (3.0, 1.2), (1.2, 0.6), (1.2, 0.6), (None, None), (1.0, 0.5))):
     """Six staves, some with lines broken into dashes (as binarizing breaks
     thin lines on a low-resolution scan): (dash, gap) in spaces, None solid."""
-    kinds = ((None, None), (3.0, 1.2), (1.2, 0.6), (1.2, 0.6), (None, None), (1.0, 0.5))
     rng = np.random.default_rng(seed)
     w, gap = 1400, 7.0
     img = np.full((int(300 + len(kinds) * (4 + gap) * S), w), 255, np.uint8)
@@ -247,6 +246,17 @@ def test_staves_whose_lines_binarizing_broke_into_dashes_are_found(monkeypatch):
     # without the second look (gaps bridged) the dashed staves are lost
     monkeypatch.setattr(geometry, "BROKEN", 0.0)
     assert len(geometry.find_staves(img)) < len(tops)
+
+
+def test_a_page_whose_every_staff_binarizing_broke_into_dashes_is_read():
+    # a 1-bit scan of a thin-lined print: no staff keeps a line long enough
+    # for the first look, so no staff of the first reading can call for the
+    # second one; the page is then read with the gaps bridged
+    img, tops = _dashed_page(kinds=((1.2, 0.6), (1.0, 0.5), (1.2, 0.6), (1.0, 0.5)))
+    found = geometry.find_staves(img)
+    assert [round(t["top"]) for t in found] == [round(t) for t in tops]
+    pg = pages.prepare_page(pages.PageSource("p", img), None)
+    assert len(pg.staves) == len(tops)
 
 
 def test_a_curled_page_the_page_dewarp_took_is_straightened_by_its_staves():
