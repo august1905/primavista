@@ -4,7 +4,7 @@
                                    [--out primavista/models/calibration.json]
 
 Input: attribution.py --lists writes, next to the lists, NAME.dets.jsonl:
-per line the detections of the confusable classes (net.ALT_FAMILIES) with
+per line the detections of the confusable classes (net.alt_families) with
 their score, the true class at their place and whether they are right.
 
 * per class: an isotonic map score -> P(the detection is a right object of
@@ -26,7 +26,7 @@ sys.path[:0] = [os.path.dirname(HERE)]
 from primavista import net  # noqa: E402
 from primavista.detections import NAMES  # noqa: E402
 
-FAM_OF = {NAMES[k]: i for i, f in enumerate(net.ALT_FAMILIES) for k in f}
+FAM_OF = {NAMES[k]: i for i, f in enumerate(net.alt_families(NAMES)) for k in f}
 
 
 def load(paths):

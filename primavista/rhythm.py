@@ -14,7 +14,9 @@ of its duration (and of its tuplet group's ratio, at the group's first
 event) is a branch. Placing it is checked against the last event of every
 other chain:
 
-    |dx| <= tight          same column     -> same onset (else heavy cost)
+    |dx| <= core           same column     -> same onset (else heavy cost)
+    core < |dx| <= tight   column's edge   -> same onset (else a lighter cost:
+                                              tight spacing sets onsets this close)
     tight < dx <= loose    near column     -> later onset, or the same one
                                               (a head pushed aside) at a small cost
     dx > loose             later column    -> strictly later onset (else pruned)
@@ -98,6 +100,12 @@ WIDEN = 4
 # it counts as equal, above SPACE_ORDER as clearly more
 SPACE_EQUAL = 0.15
 SPACE_ORDER = 0.35
+# the core of a column (il): heads sounding together sit within a quarter
+# space of each other across staves (99% of engraved pairs); between it and
+# the column's edge (0.55 il), tightly spaced music (16ths or a dotted rhythm
+# against the other staff) also sets different onsets, so a different onset
+# there costs "column_edge", not "column"
+COLUMN_CORE = 0.3
 
 
 def ticks(q):
@@ -252,6 +260,7 @@ def _solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=
         return []
     w = weights or _costs.weights()
     W_COL, W_FAR, W_NEAR, W_PUSH = w["column"], w["far_same"], w["near_same"], w["pushed"]
+    W_COLE = w.get("column_edge", W_COL)
     W_CTUP = w["column_tuplet"]
     W_GAP, W_LATE = w["gap"], w["late"]
     W_SEQ, W_SORD = w.get("space_equal", 0.0), w.get("space_order", 0.0)
@@ -266,6 +275,7 @@ def _solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=
         for a, b in zip(es, es[1:]):
             a.next_x = b.x
     tight, loose = 0.55 * il, 2.2 * il
+    core = COLUMN_CORE * il
     Lmax = L_nom if L_nom else (max_len or 16 * TPQ)
     chain_ids = sorted(by_chain)
     cpos = {c: i for i, c in enumerate(chain_ids)}
@@ -348,7 +358,7 @@ def _solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=
                     continue
                 # ---- consistency with the last event of every other chain
                 pc = 0.0
-                n_col = n_near = n_far = n_ctup = 0
+                n_col = n_cole = n_near = n_far = n_ctup = 0
                 ok = True
                 for j in range(nC):
                     if j == ci or lastx[j] is None:
@@ -365,9 +375,12 @@ def _solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=
                             # 16th, a head's width to its right)
                             pc += W_CTUP
                             n_ctup += 1
-                        elif t != tf:
+                        elif t != tf and abs(dx) <= core:
                             pc += W_COL
                             n_col += 1
+                        elif t != tf:
+                            pc += W_COLE
+                            n_cole += 1
                     elif dx < 0:
                         # (a pushed head read in its partner's column, left of
                         # an event already placed) the event to the right is later
@@ -397,6 +410,8 @@ def _solve(events, n_chains, groups, L_nom=None, il=20.0, short_cost=None, beam=
                 fstep = ofeat
                 if n_col:
                     fstep = fstep + (("column", n_col),)
+                if n_cole:
+                    fstep = fstep + (("column_edge", n_cole),)
                 if n_ctup:
                     fstep = fstep + (("column_tuplet", n_ctup),)
                 if n_near:

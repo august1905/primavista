@@ -663,7 +663,7 @@ def det_records(js, a):
     import reader_data as rd
     from primavista import net
     from primavista.detections import NAMES
-    fam_of = {NAMES[k]: i for i, f in enumerate(net.ALT_FAMILIES) for k in f}
+    fam_of = {NAMES[k]: i for i, f in enumerate(net.alt_families(NAMES)) for k in f}
     tr = rd.parse_objects(js)
     tcls = [NAMES[int(c)] for c in tr[:, 0]] if len(tr) else []
     gs = [g for g in a.d.glyphs if g.cls in fam_of]

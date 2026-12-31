@@ -2110,3 +2110,28 @@ def test_six_equal_values_under_one_unmarked_tuplet_are_a_sextuplet():
             if e.tuplet:
                 tups.setdefault((e.staff, tuple(e.tuplet)), []).append(e.kind)
         assert sorted((s, t, len(v)) for (s, t), v in tups.items()) == [(1, (3, 2), 5), (1, (6, 4), 6), (2, (6, 4), 6)], tups
+
+
+def test_barlines_of_a_staff_caught_above_the_system_leave_its_own_barlines():
+    """An image cut for a piano system often catches the foot of the voice staff above, whose
+    barlines stand at the same x. Merged with the piano's they ran past the system and the
+    bars were lost (the system read as one bar). A line wholly outside the system, paper
+    between, is another staff's; one that runs on through the system (a cursor) is still
+    rejected."""
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "C5/1"), (2, "C3/1")]}, {"voices": [(1, "D5/1"), (2, "D3/1")]},
+        {"voices": [(1, "E5/1"), (2, "E3/1")]}]})
+    base = toy.engrave(spec).masks["barline_thin"]
+    ys, xs = np.nonzero(base > 0)
+    top, il = int(ys.min()), 20
+    above = base.copy()
+    for x in sorted(set(xs.tolist())):
+        above[max(0, top - 7 * il):top - 3 * il, x] = 1.0      # the voice staff's barlines, a gap of 3 spaces
+    res, _ = assemble.assemble(_engrave_with(spec, barline_thin=above))[:2]
+    assert len(res.measures) == 3
+    run_on = base.copy()
+    xb = sorted(set(xs.tolist()))
+    x_mid = xb[len(xb) // 2]
+    run_on[max(0, top - 7 * il):top, x_mid] = 1.0             # one continuous line from far above: a cursor
+    res2, _ = assemble.assemble(_engrave_with(spec, barline_thin=run_on))[:2]
+    assert len(res2.measures) < 3

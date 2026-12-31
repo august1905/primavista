@@ -127,6 +127,31 @@ def test_late_voice_just_right_of_a_column_sounds_with_it():
     assert sols[0].onsets[1] == 0 and sols[0].onsets[5] == 2 * T
 
 
+def test_tightly_spaced_onsets_may_sit_at_a_columns_edge():
+    """Tightly spaced music sets a 16th's step against the other staff less
+    than half a space apart: a dotted 8th in the treble 0.4 spaces left of a
+    bass 8th a 16th later. Only the column's core (0.3 spaces) binds onsets
+    with the full charge; at its edge a different onset costs "column_edge".
+    Regression: generated pages spaced like real editions (0.38 heads a
+    space), whose true readings paid a full column charge."""
+    T = rhythm.TPQ
+    il = 10.0
+
+    def ev(i, c, x, d):
+        return rhythm.SEvent(i, c, x, [(d, 0.0), (d // 2, 3.0), (d * 3 // 2, 3.0)], None, 0, cfeat=[(), (), ()])
+
+    def read(bass_x):
+        evs = [ev(0, 0, 100.0, T // 4), ev(1, 0, 110.0, 3 * T // 4), ev(2, 0, 140.0, T),
+               ev(3, 1, 100.0, T // 2), ev(4, 1, bass_x, T // 2), ev(5, 1, 140.0, T)]
+        return rhythm.solve(evs, 2, {}, L_nom=2 * T, il=il, n_alt=3, weights=dict(costs.HAND), widen_at=None)[0]
+
+    edge = read(110.0 + 0.4 * il)
+    assert edge.onsets[4] == T // 2 and edge.onsets[1] == T // 4
+    # within the core the pair still sounds together
+    core = read(110.0 + 0.2 * il)
+    assert core.onsets[4] == core.onsets[1]
+
+
 def test_tuplets_are_spaced_by_their_written_values():
     """An 8th and three triplet 16ths, all a space apart (as engravers set
     them): the triplet reading is charged for the spacing as the plain 8th

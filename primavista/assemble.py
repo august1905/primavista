@@ -415,6 +415,14 @@ def pitch_conf(psrc, f):
     return float(1.0 / (1.0 + math.exp(-z)))
 
 
+def _outside_system(y0, y1, top, bottom, il):
+    """A barline piece wholly outside the system, more than a space of paper between: the
+    barline of another staff the image caught (the foot of a voice staff above a piano
+    system), not a piece of this system's. Merged with the barline below it at the same x
+    it would run past the staves and be rejected, and the system would lose its bars."""
+    return y1 < top - il or y0 > bottom + il
+
+
 def _components(mask, min_area=2):
     """Connected components of a binary mask: list of (x0, y0, w, h, area, label) and the label image."""
     m = mask.astype(np.uint8)
@@ -511,6 +519,8 @@ class Assembler:
                     continue
                 cols = np.nonzero((lab[y:y + h, x:x + w] == i).any(0))[0]
                 xc = x + float(cols.mean()) + 0.5 if len(cols) else x + w / 2
+                if _outside_system(y, y + h, top_all, bot_all, il):
+                    continue
                 lines.append({"x": xc, "y0": y, "y1": y + h, "w": float(len(cols)), "kind": kind})
         # merge pieces of one line (a broken mask): same x, stacked
         lines.sort(key=lambda b: (round(b["x"] / (0.3 * il)), b["y0"]))

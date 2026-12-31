@@ -24,6 +24,7 @@ DEFAULT_PATH = os.path.join(HERE, "models", "costs.json")
 HAND = {
     # ---- rhythm.solve: where an event sits against the other voices
     "column": 10.0,          # same column, different onsets
+    "column_edge": 2.0,      # at a column's edge (0.3-0.55 il apart), different onsets
     "column_tuplet": 1.5,    # nearly one column, a tuplet's onset a fraction of a beat off a plain one's
     "far_same": 6.0,         # far apart, same onset
     "near_same": 0.8,        # near (a pushed-aside head), same onset
@@ -81,7 +82,7 @@ HAND = {
 }
 NAMES = list(HAND)
 # charges about where events sit and how long the bar is, not misreads of an event
-STRUCTURAL = {"column", "column_tuplet", "far_same", "near_same", "pushed", "late", "gap", "late_dist", "late_level", "early_end",
+STRUCTURAL = {"column", "column_edge", "column_tuplet", "far_same", "near_same", "pushed", "late", "gap", "late_dist", "late_level", "early_end",
               "staff_incomplete", "short", "short_pickup", "short_edge", "split", "cross_staff", "overfull", "space_equal",
               "space_order"}
 
