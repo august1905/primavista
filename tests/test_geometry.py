@@ -382,3 +382,31 @@ def test_a_track_with_a_long_gap_does_not_bulge_between_its_samples():
     yd = 300 + 40 * np.sin((xd - 100) / 1000 * np.pi)
     pd = geometry._fit(xd, yd, 1200, 20.0)
     assert len(pd) == 4 and np.abs(np.polyval(pd, xd) - yd).max() < 2
+
+
+def _curl_track(pts, x0, x1, S):
+    """A track whose top line runs through pts (x, y) and its lines S apart."""
+    xs, ys = zip(*pts)
+    top = np.polyfit(xs, ys, len(pts) - 1)
+    polys = [top + np.r_[np.zeros(len(top) - 1), k * S] for k in range(5)]
+    xm = 0.5 * (x0 + x1)
+    ys5 = [float(np.polyval(p, xm)) for p in polys]
+    return {"polys": polys, "span": (float(min(xs)), float(max(xs))), "x0": x0, "x1": x1,
+            "top": ys5[0], "bot": ys5[4], "S": S}
+
+
+def test_a_curled_staff_found_again_along_its_end_overlaps_it():
+    # page bench 0038 curl: the page's corner lifted, a staff rises four
+    # spaces over its last third, and a short track along its end lies on
+    # its lines. Their tops, each at its own middle, lie five spaces apart;
+    # in the columns both cover, on each other: one staff, found twice (kept
+    # both, the warp folded the page there and a ghost staff came out)
+    S = 15.0
+    long = _curl_track([(330, 760), (1365, 714), (2400, 600)], 317, 2354, S)
+    short = _curl_track([(2220, 634), (2400, 608)], 1990, 2393, S)
+    assert abs(long["top"] - short["top"]) > 4 * S
+    assert geometry._overlap(short, long, 1.6 * S)
+    # the next staff down the same curl, five spaces below it, does not
+    below = _curl_track([(330, 760 + 9 * S), (1365, 714 + 9 * S), (2400, 600 + 9 * S)], 317, 2354, S)
+    assert not geometry._overlap(short, below, 1.6 * S)
+    assert not geometry._overlap(long, below, 1.6 * S)

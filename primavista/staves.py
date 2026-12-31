@@ -346,7 +346,9 @@ def _runs_past(dark, x, y, rows, S):
     by row (it may slant or bend), across gaps up to half a space; where it
     breaks off (a photo's edge line, broken in places), it is looked for on
     along its course: a line inking most of the margin's rows there, three
-    spaces or more of them up to where it ends, is the page's edge too."""
+    spaces or more of them up to where it ends, is the page's edge too. Only
+    a line's ink counts there, not a band across the page (a video frame's
+    bar, the dark beyond a photo's top edge): see _line_ink."""
     if rows is None:
         return False
     h, w = dark.shape
@@ -376,12 +378,23 @@ def _runs_past(dark, x, y, rows, S):
                 idx = np.nonzero(seg)[0] + max(0, xx - r)
                 xx = int(idx[np.argmin(np.abs(idx - xx))])
             if past(yy):
-                margin.append(bool(seg.any()))
+                margin.append(bool(seg.any()) and _line_ink(dark[yy], xx, S))
         while margin and not margin[-1]:
             margin.pop()
         if len(margin) >= 3 * S and sum(margin) >= 0.6 * len(margin):
             return True
     return False
+
+
+def _line_ink(row, x, S):
+    """Is the ink at x of a pixel row a line's, not a band's across the page?
+    A line (a page's edge, thin or the border of the dark beyond it) ends
+    within a space of x on at least one side; a band (a video frame's bar
+    above the music, the dark beyond a photo's top edge) runs on far both
+    ways."""
+    n = int(round(S))
+    left, right = row[max(0, x - n):x], row[x + 1:x + 1 + n]
+    return not (len(left) == n and left.all() and len(right) == n and right.all())
 
 
 def _brace_rows(win):

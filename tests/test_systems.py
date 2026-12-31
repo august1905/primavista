@@ -419,3 +419,20 @@ def test_a_broken_page_edge_line_does_not_join_single_staves():
         img[max(0, y):y + 9 * S, x - int(0.8 * S):x] = 30
     got, pg = _systems(img)
     assert [len(s) for s in got] == [1] * 6, [l[1] for l in pg.links]
+
+
+def test_a_frame_around_the_music_does_not_split_a_piano_system():
+    # a video frame round the music: thick dark bars above and below the
+    # system, past where a joint may reach; up from the brace the bar inks
+    # most of the margin's rows, but as a band across the page, not as a
+    # line going on (page bench 0024 video: the piano split in two)
+    img, tops = _page([["p", "p"]], h=600)
+    pad = np.full((100, img.shape[1]), 255, np.uint8)
+    img = np.vstack([pad, img, pad])                  # staves at 240..520
+    xa, xb, t = X0 - 4 * S, X1 + 4 * S, int(2.5 * S)
+    img[100:100 + t, xa - t:xb + t] = 0               # top bar, 4.5 spaces up
+    img[610:610 + t, xa - t:xb + t] = 0               # bottom bar
+    img[100:610 + t, xa - t:xa] = 0                   # sides
+    img[100:610 + t, xb:xb + t] = 0
+    got, pg = _systems(img)
+    assert [len(s) for s in got] == [2], [l[1] for l in pg.links]

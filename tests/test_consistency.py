@@ -327,6 +327,161 @@ def test_a_staff_alone_takes_the_clef_its_key_signature_shows():
     assert res.clefs[0] == ALTO and _midis(res, 1) == [63, 62, 60, 58, 56]
 
 
+# ----------------------------------------------------------------------------- key signatures
+def _grand(fifths, treble, bass, time=(4, 4), print_time=True):
+    return {"staves": 2, "clefs": [G, Fc], "fifths": fifths, "time": time, "print_time": print_time,
+            "measures": [{"voices": [(1, treble), (2, bass)]}]}
+
+
+def _key_glyphs(d, staff_below):
+    """The key's accidentals of the upper (False) or lower (True) staff, left to right."""
+    first = min(g.cx for g in d.glyphs if g.cls.startswith("notehead"))
+    ys = sorted({round(g.cy) for g in d.glyphs if g.cls.startswith("clef_")})
+    mid = (ys[0] + ys[-1]) / 2
+    return sorted((g for g in d.glyphs if g.cls in ("acc_sharp", "acc_flat") and g.cx < first
+                   and (g.cy > mid) == staff_below), key=lambda g: g.cx)
+
+
+def test_a_key_one_staff_lost_accidentals_of_is_the_key_the_other_staff_reads():
+    # the bass staff's run of sharps stops at a faint third sharp: the key is
+    # the same on every staff, and the treble's four sharps, none a note's,
+    # are the key. Regression: OLiMPiC dev, 4 sharps read as the bass's 2
+    spec = _grand(4, "D#5/4 E5/4 F#5/4 G#5/4", "E3/1")
+    d = toy.engrave(spec)
+    gone = {id(g) for g in _key_glyphs(d, True)[2:]}
+    d.glyphs = [g for g in d.glyphs if id(g) not in gone]
+    res, _, _ = assemble.assemble(d, state={})
+    assert res.key == 4 and _midis(res, 1) == [75, 76, 78, 80]
+
+
+def test_a_note_accidental_after_the_key_does_not_lengthen_it():
+    # the treble's first note's sharp stands where the key's second sharp
+    # would go, its head right after it: a note's accidental, so the key is
+    # the one sharp both staves read
+    spec = _grand(1, "C#5/4 D5/4 E5/4 F#5/4", "G2/1", print_time=False)
+    d = toy.engrave(spec)
+    f_sharp = _key_glyphs(d, False)[0]
+    il = d.interline
+    acc = min((g for g in d.glyphs if g.cls == "acc_sharp" and g.cx > f_sharp.cx + 0.5 * il
+               and abs(g.cy - f_sharp.cy) < 4 * il), key=lambda g: g.cx)
+    head = min((g for g in d.glyphs if g.cls.startswith("notehead") and g.cx > acc.cx
+                and abs(g.cy - acc.cy) < 0.5 * il), key=lambda g: g.cx)
+    dx = (f_sharp.x1 + 0.3 * il + acc.w / 2) - acc.cx
+    for g in d.glyphs:          # the first note's column, moved up to the key
+        if acc.x0 - 0.1 * il <= g.cx <= head.x1 + 0.6 * il and abs(g.cy - f_sharp.cy) < 6 * il:
+            g.cx += dx
+    res, _, _ = assemble.assemble(d, state={})
+    assert res.key == 1 and 73 in _midis(res, 1)
+
+
+def test_a_stray_head_left_of_the_opening_clef_is_no_music():
+    # a speck in the margin read as a head: the key after the clef (here
+    # read on one staff only, and no time signature) is still the system's
+    # opening key.
+    # Regression: OLiMPiC dev, the key taken for a key change "after the
+    # music", not on every staff, and dropped
+    import copy
+    spec = _grand(-1, "Bb4/4 C5/4 D5/4 F5/4", "C3/1", print_time=False)
+    d = toy.engrave(spec)
+    gone = {id(g) for g in _key_glyphs(d, True)}
+    d.glyphs = [g for g in d.glyphs if id(g) not in gone]
+    clef = min((g for g in d.glyphs if g.cls == "clef_G"), key=lambda g: g.cx)
+    speck = copy.copy(next(g for g in d.glyphs if g.cls == "notehead_black"))
+    speck.cx, speck.cy = clef.x0 - 1.5 * d.interline, clef.cy + d.interline
+    d.glyphs.append(speck)
+    res, _, _ = assemble.assemble(d, state={})
+    assert res.key == -1 and _midis(res, 1) == [70, 72, 74, 77]
+
+
+def test_a_key_accidental_also_read_as_a_rest_is_still_the_key():
+    # the treble's key sharp read as an 8th rest: the bass's key sharp, right
+    # after its clef and before its first note, is the opening key
+    spec = _grand(1, "G4/4 A4/4 B4/4 F#5/4", "G2/1")
+    d = toy.engrave(spec)
+    sharp = _key_glyphs(d, False)[0]
+    sharp.cls = "rest_8th"
+    clef = max((g for g in d.glyphs if g.cls == "clef_F"), key=lambda g: g.cy)
+    sharp.cx = clef.x1 + 0.2 * d.interline + sharp.w / 2
+    res, _, _ = assemble.assemble(d, state={})
+    assert res.key == 1 and 78 in _midis(res, 1)
+
+
+def test_a_page_key_printed_in_full_fills_a_system_that_lost_one_accidental():
+    # a page is one piece: a later system whose key lost its last sharp on
+    # every staff (faint print) keeps the key the systems before printed in
+    # full; read alone it would read the shorter key
+    first = _grand(3, "C#5/4 D5/4 E5/4 F#5/4", "A2/1", print_time=False)
+    later = _grand(3, "G#4/4 A4/4 B4/4 C#5/4", "E3/1", print_time=False)
+    d1 = toy.engrave(first)
+    _, st, _ = assemble.assemble(d1, state={})
+    assert st["fifths"] == 3 and st["key_full"] == 1
+
+    def faint():
+        d = toy.engrave(later)
+        gone = {id(g) for b in (False, True) for g in _key_glyphs(d, b)[2:]}
+        d.glyphs = [g for g in d.glyphs if id(g) not in gone]
+        return d
+    alone, _, _ = assemble.assemble(faint(), state={})
+    assert alone.key == 2
+    res, st2, _ = assemble.assemble(faint(), state=st)
+    assert res.key == 3 and _midis(res, 1) == [68, 69, 71, 73]
+    assert st2["fifths"] == 3 and st2["key_full"] == 1
+
+
+# ----------------------------------------------------------------------------- tuplets (simile)
+TRIPLETS_34 = _two_staff([{"voices": [(1, "3n( C5/8 D5/8 E5/8 ) 3n( F5/8 E5/8 D5/8 ) 3n( C5/8 D5/8 E5/8 )"),
+                                      (2, "3n( C3/8 E3/8 G3/8 ) 3n( C3/8 E3/8 G3/8 ) 3n( C3/8 E3/8 G3/8 )")]}] * 3)
+
+
+def test_a_system_in_unmarked_triplets_reads_its_simple_meter():
+    # no number printed (left out after the first ones, simile): the
+    # triplets are one decision for the system, not one per bar, and groups
+    # read as triplets are no compound beats. Regression: OLiMPiC dev, 3/4
+    # in unmarked triplets read as 9/8
+    d = toy.engrave(TRIPLETS_34)
+    res, st, _ = assemble.assemble(d, state={})
+    n, exact, _ = toy.compare(res, d.truth)
+    assert res.time == (3, 4) and exact == n
+    assert st["tuplet_shapes"]          # read as tuplets: carried to the next system
+
+
+def test_a_tuplet_read_in_a_system_before_carries_to_the_next():
+    # the first system prints its triplets' 3; the next leaves it out: the
+    # shape read as a triplet before is the passage's pattern, cheap to read
+    # so again (and carried on)
+    def spec(mark, print_time):
+        return {"staves": 2, "clefs": [G, Fc], "fifths": 0, "time": (4, 4), "print_time": print_time,
+                "measures": [{"voices": [(1, f"{mark}( C5/8 D5/8 E5/8 ) F5/4 G5/2"), (2, "C3/1")]}] * 2}
+    _, st, _ = assemble.assemble(toy.engrave(spec("3", True)), state={})
+    assert len(st["tuplet_shapes"]) == 1
+    costs = {}
+    for name, state in (("alone", {"time": [4, 4]}), ("after", st)):
+        d = toy.engrave(spec("3n", False))
+        res, st2, _ = assemble.assemble(d, state=dict(state))
+        n, exact, _ = toy.compare(res, d.truth)
+        assert exact == n
+        costs[name] = sum(m.cost for m in res.measures)
+    assert costs["after"] < 0.5 * costs["alone"]
+    assert [k for k, _ in st2["tuplet_shapes"]] == [k for k, _ in st["tuplet_shapes"]]
+
+
+def test_an_inferred_tuplet_carries_as_far_as_it_was_borne_out():
+    # a shape the system before read as a triplet in one group without a
+    # number counts once here, not as a printed number: one misread group
+    # cannot set the pattern for the page
+    shape = [["chord", "1/2"]] * 3
+    spec = {"staves": 2, "clefs": [G, Fc], "fifths": 0, "time": (4, 4), "print_time": False,
+            "measures": [{"voices": [(1, "3n( C5/8 D5/8 E5/8 ) F5/4 G5/2"), (2, "C3/1")]}] * 2}
+    cost = {}
+    for name, carried in (("alone", []), ("once", [[shape, 1]]), ("printed", [[shape, assemble.SIMILE_PRINTED]])):
+        d = toy.engrave(spec)
+        res, _, _ = assemble.assemble(d, state={"time": [4, 4], "tuplet_shapes": carried})
+        n, exact, _ = toy.compare(res, d.truth)
+        assert exact == n
+        cost[name] = sum(m.cost for m in res.measures)
+    assert cost["printed"] < cost["once"] < cost["alone"]
+
+
 # ----------------------------------------------------------------------------- read_images settles guesses
 def _fake_reader(monkeypatch, systems):
     """read_array reading the toy systems `systems` (detections) in turn, with

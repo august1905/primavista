@@ -860,16 +860,32 @@ def _find(gray, dark, S, lw, close=0.0):
     # found offset onto its ledger lines; a stack of ledger lines, which
     # continues the staff's own grid a space or two above or below it): the
     # one with the most line evidence along it wins. Two real staves are
-    # always more than a space and a half apart.
+    # always more than a space and a half apart, measured in the columns
+    # both cover (a curled page bends a staff spaces up or down from its
+    # middle, where its top and bottom are given)
     out.sort(key=lambda s: -s["weight"])
     keep = []
     for s in out:
-        if any(s["top"] < k["bot"] + 1.6 * s["S"] and k["top"] < s["bot"] + 1.6 * s["S"]
-               and min(s["x1"], k["x1"]) > max(s["x0"], k["x0"]) for k in keep):
+        if any(_overlap(s, k, 1.6 * s["S"]) for k in keep):
             continue
         keep.append(s)
     keep.sort(key=lambda s: s["top"])
     return keep
+
+
+def _overlap(s, k, gap):
+    """Do tracks s and k share columns and, in the middle of those, lie
+    closer than gap (their lines' top and bottom there, from their fits)?"""
+    a, b = max(s["x0"], k["x0"]), min(s["x1"], k["x1"])
+    if b <= a:
+        return False
+    x = 0.5 * (a + b)
+
+    def ends(t):
+        xx = float(np.clip(x, *t["span"]))
+        return float(np.polyval(t["polys"][0], xx)), float(np.polyval(t["polys"][-1], xx))
+    (st, sb), (kt, kb) = ends(s), ends(k)
+    return st < kb + gap and kt < sb + gap
 
 
 def _drift(staves, a, b, xa, xb):

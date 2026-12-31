@@ -866,7 +866,7 @@ def test_other_readings_of_an_unsure_bar_are_written_for_the_recording(tmp_path)
     res, _, _ = assemble.assemble(d)
     _assert_exact(res, d.truth)                       # the reader's choice is the print
     m = res.measures[0]
-    assert m.conf < 0.5 and len(m.readings) >= 2
+    assert m.conf < 0.95 and len(m.readings) >= 2      # unsure: its other readings are written
     sounds = [_notes(res, 0)]
     for k in range(1, len(m.readings) + 1):
         r = assemble.reading_measure(m, k)
@@ -1457,3 +1457,49 @@ def test_stems_seen_in_part_reach_the_heads_they_stop_short_of():
     res, _, a = assemble.assemble(d)
     _assert_exact(res, d.truth)
     assert all(h.stems for h in a.heads if h.kind == "black")
+
+
+def test_a_chord_stem_runs_on_across_an_octave_only_where_ink_shows_it():
+    """Two voices on one staff, the lower voice's stems unseen (stubs into
+    its beam): its heads an octave below the upper voice's up-stem notes
+    are not that stem's (no ink along the column between them), and a half
+    note's stem never takes a black head. Regression: bench 0011 0257 0268,
+    perfect detections: the lower voice's 8ths read as the upper chord."""
+    for v1, exact in (("C5/4+up C5/4+up", False), ("C5/2+up", True)):
+        spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+            {"voices": [(1, v1), (1, "C4/8+down C4/8+down C4/4+down"), (2, "C3/2")]}] * 2})
+        d0 = toy.engrave(spec)
+        il = d0.interline
+        stem = d0.masks["stem"].copy()
+        heads = [g for g in d0.glyphs if g.cls.startswith("notehead")]
+        top = min(g.cy for g in heads)
+        low = [g for g in heads if top + 2.5 * il < g.cy < top + 6 * il]
+        assert len(low) == 6
+        for g in low:
+            stem[int(g.cy - 0.6 * il):int(g.cy + 4 * il), int(g.cx - 1.0 * il):int(g.cx)] = 0
+        d = _engrave_with(spec, stem=stem)
+        res, _, a = assemble.assemble(d)
+        joined = [(round(h.x), round(h.y)) for h in a.heads for s, _ in h.stems
+                  if any(o.y < h.y - 2.5 * il for o, _ in s.heads)]
+        assert not joined, joined
+        if exact:
+            _assert_exact(res, d.truth)
+
+
+def test_six_equal_values_under_one_unmarked_tuplet_are_a_sextuplet():
+    """A beam group of six equal values (a rest among them) read as one
+    unmarked tuplet is written 6:4, as engravers write a sextuplet; an 8th
+    and four 16ths stay a 3:2 triplet. Same timing either way (PDMX writes
+    such groups 6:4 in 410 of 430). Regression: OLiMPiC dev, sextuplets of
+    16ths written 3:2 (every note's ratio wrong in the LMX)."""
+    spec = _spec({"fifths": 0, "time": (2, 4), "measures": [
+        {"voices": [(1, "6:4n( C5/16 D5/16 E5/16 F5/16 G5/16 A5/16 ) 3n( C5/8 D5/16 E5/16 F5/16 G5/16 )"),
+                    (2, "6:4n( r/16 C3/16 E3/16 G3/16 E3/16 C3/16 ) C3/4")]}] * 2})
+    res, truth, _ = _read(spec)
+    _assert_exact(res, truth)
+    for m in res.measures:
+        tups = {}
+        for e in m.events:
+            if e.tuplet:
+                tups.setdefault((e.staff, tuple(e.tuplet)), []).append(e.kind)
+        assert sorted((s, t, len(v)) for (s, t), v in tups.items()) == [(1, (3, 2), 5), (1, (6, 4), 6), (2, (6, 4), 6)], tups

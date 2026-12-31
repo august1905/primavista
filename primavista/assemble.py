@@ -43,6 +43,48 @@ FLAG_N = {"flag_8th": 1, "flag_16th": 2, "flag_32nd": 3, "flag_64th": 4}
 TUPLET_N = {"tuplet_2": 2, "tuplet_3": 3, "tuplet_4": 4, "tuplet_5": 5, "tuplet_6": 6, "tuplet_7": 7,
             "tuplet_9": 9}
 OTTAVA = {"ottava_8va": 1, "ottava_8vb": -1, "ottava_15ma": 2, "ottava_15mb": -2}
+
+
+def triplet_ratio(es):
+    """(actual, normal) a beam group read as one triplet-family tuplet is
+    written with: six equal values (a rest among them) under one unmarked
+    tuplet are a sextuplet, 6:4, as engravers write them; any other group
+    3:2. The timing is the same, only the notation differs. PDMX (10,000
+    random scores, deduplicated, no licence conflict, OpenScore Lieder
+    left out): of the beam groups of six equal values all in tuplets with
+    no number shown, 410 are one 6:4 tuplet, 20 two 3:2 triplets and none
+    one 3:2; of the unmarked tuplets over six equal values (rests
+    counted), 514 are 6:4 and 1 is 3:2."""
+    ws = [e.cands[0].written for e in es if e.cands]
+    if len(ws) == 6 and len(set(ws)) == 1:
+        return (6, 4)
+    return (3, 2)
+
+
+# A tuplet printed once and then left unmarked (simile) is one decision for
+# the passage, not one per group: beam groups of one shape share the cost of
+# an unmarked tuplet over the system, and a shape printed with its number in
+# this system or the ones before (state "tuplet_shapes", until a time
+# signature changes the meter) counts as SIMILE_PRINTED groups more; one the
+# systems before read as a tuplet unprinted, as many as they read so
+# (Assembler._simile_prep). TUPLET_CARRY: shapes carried at most.
+SIMILE_PRINTED = 8
+TUPLET_CARRY = 12
+
+
+def group_shape(es):
+    """A beam group's shape: its events' kinds and written values, left to right."""
+    return tuple((e.kind, e.cands[0].written if e.cands else None) for e in sorted(es, key=lambda e: e.x))
+
+
+def _shape_key(sh):
+    return [[k, str(w)] for k, w in sh]
+
+
+def _shape_of_key(key):
+    return tuple((k, F(w) if w not in (None, "None") else None) for k, w in key)
+
+
 # (hand values; the weights in force are costs.weights()["overfull"], ["split"])
 C_OVERFULL = 15.0     # a bar that only reads longer than its time signature
 C_SPLIT = 1.0         # reading a one-voice-looking staff as two voices
@@ -52,6 +94,11 @@ N_SOLS = 8            # readings the solver returns per bar (the best first)
 # shared by its attempts. Bench: 1 bar in 366 goes past it
 BAR_WORK = 600_000
 N_READINGS = 3        # alternative readings kept per bar that SOUND different from the best
+# a chord's stem run on to a stemless head RUNON_LONG interlines or more beyond
+# its head end needs ink along the gap on RUNON_INK of the rows
+# (Assembler._stems_to_free_heads)
+RUNON_LONG = 2.5
+RUNON_INK = 0.2
 # time signatures: a digit the net is less sure of than TS_SURE leaves the
 # meter to the notes; one seen at TS_SEEN marks that a time signature is
 # printed there at all (fonts the net knows read 0.9+; a jazz font's 6 read
@@ -691,16 +738,37 @@ class Assembler:
         self.heads = [h for h in self.heads if id(h) not in drop]
         return True
 
+    def _find_first_x(self, clefs):
+        """first_x: the first "musical" x of each staff, its first head or
+        rest. Nothing left of the clef a staff opens with is music, and a
+        rest boxed over an accidental is that accidental read twice (the
+        system's key then stood "after the music" and was taken for a key
+        change on one staff and dropped. Regression: OLiMPiC dev, a stray
+        head in the margin; a key's sharp also read as an 8th rest)."""
+        il = self.il
+        st = self.sys.staves
+        open_x = {}
+        for s, lst in clefs.items():
+            if lst and lst[0][3].x0 < st[s].x0 + 3 * il:
+                open_x[s] = lst[0][3].x0
+        accs = self.glyphs("acc_", min_score=0.35)
+
+        def on_acc(g):
+            area = max(1e-6, g.w * g.h)
+            return any(max(0.0, min(g.x1, a.x1) - max(g.x0, a.x0)) * max(0.0, min(g.y1, a.y1) - max(g.y0, a.y0))
+                       >= 0.5 * min(area, a.w * a.h) for a in accs)
+        self.first_x = {}
+        for h in self.heads:
+            if h.x1 > open_x.get(h.staff, -1e9):
+                self.first_x[h.staff] = min(self.first_x.get(h.staff, 1e9), h.x0)
+        for g in self.glyphs("rest_", min_score=0.3):
+            s = self.staff_of(g.cx, g.cy)
+            if g.x1 > open_x.get(s, -1e9) and not on_acc(g):
+                self.first_x[s] = min(self.first_x.get(s, 1e9), g.x0)
+
     def _clefs_keys_times_once(self):
         il = self.il
         st = self.sys.staves
-        # first "musical" x of each staff: first head or rest
-        self.first_x = {}
-        for h in self.heads:
-            self.first_x[h.staff] = min(self.first_x.get(h.staff, 1e9), h.x0)
-        for g in self.glyphs("rest_", min_score=0.3):
-            s = self.staff_of(g.cx, g.cy)
-            self.first_x[s] = min(self.first_x.get(s, 1e9), g.x0)
         # clefs
         clefs = {s.index: [] for s in st}
         for g in self.glyphs("clef_", min_score=0.4):
@@ -727,6 +795,7 @@ class Assembler:
                     keep.append(t)
             clefs[s] = keep
         self.clef_list = clefs
+        self._find_first_x(clefs)
         prev = self.state.get("clefs") or []
         prev_src = self.state.get("clef_src") or []
         self.init_clef = {}
@@ -792,9 +861,19 @@ class Assembler:
         # further on is printed on every staff at a barline (and naturals
         # cancel exactly the accidentals of the key before). Accidentals of
         # the first notes after a barline or a clef change are not one.
-        x_music = min(self.first_x.values()) if self.first_x else 1e9
+        x_music_all = min(self.first_x.values()) if self.first_x else 1e9
+        key_nat = {}
+        # (a key right after the clef a staff opens with, before that staff's
+        # first note, is the opening key whatever another staff's first
+        # "note" is. Regression: OLiMPiC dev, the treble's key sharp read as
+        # an 8th rest made the bass's key sharp a key change and dropped it)
+        x_open = {s: max([c[3].x1 for c in clefs.get(s, [])[:1] if c[3].x0 < st[s].x0 + 3 * il] + [st[s].x0])
+                  for s in range(self.n)}
         for k, lst in sorted(found.items()):
             xa, s, fifths, ids, xend, nat, glyphs = max(lst, key=lambda t: (len(t[3]), -t[1]))
+            x_music = x_music_all
+            if all(t[0] <= x_open[t[1]] + 0.5 * il for t in lst):
+                x_music = max(x_music, min(self.first_x.get(t[1], 1e9) for t in lst))
             if xa < x_music - 0.5 * il and self.n > 1 and len({t[2] for t in lst}) > 1:
                 # staves disagree on the system's key: the key is the same on
                 # every staff, so an extra accidental on one is a note's
@@ -804,6 +883,7 @@ class Assembler:
                 # staff lost a key accidental, else the shorter one)
                 cur = self.key_changes[-1][1] if self.key_changes else self.state.get("fifths")
                 fifths = max(cnt, key=lambda f: (cnt[f], f == cur, -abs(f)))
+                fifths = self._longer_key(lst, fifths)
                 keep = []
                 for t in lst:
                     if t[2] == fifths:
@@ -813,9 +893,11 @@ class Assembler:
                         gl = [g for g in gl if g.cls == "acc_natural"][:t[5]] +                             [g for g in gl if g.cls != "acc_natural"][:abs(fifths)]
                         keep.append((t[0], t[1], fifths, {id(g) for g in gl}, max([g.x1 for g in gl], default=t[0]),
                                      t[5], gl))
+                    elif t[2] * fifths > 0:
+                        keep.append(t)      # the key read short there: its accidentals are the key's
                 self.log.append(f"key {fifths}: staves read {sorted(cnt.items())}")
                 lst = keep
-                xa, s, fifths, ids, xend, nat, glyphs = max(lst, key=lambda t: (len(t[3]), -t[1]))
+                xa, s, _, ids, xend, nat, glyphs = max(lst, key=lambda t: (abs(t[2]), len(t[3]), -t[1]))
             if xa >= x_music - 0.5 * il:
                 prev = self.key_changes[-1][1] if self.key_changes else (self.state.get("fifths") or 0)
                 why = None
@@ -833,7 +915,9 @@ class Assembler:
             for t in lst:
                 self.keysig_ids |= t[3]
             self.key_changes.append((xa, fifths, xend))
+            key_nat[xa] = max(t[5] for t in lst)
         self.key_changes.sort()
+        self._page_key(key_nat)
         # the second boxes of key accidentals are no notes' accidentals
         self.keysig_ids |= {d for d, k in dup_of.items() if id(k) in self.keysig_ids}
         # time signatures: digits stacked on each staff at one x. One the
@@ -1109,6 +1193,69 @@ class Assembler:
         fifths = n_sh if kind == "s" else -n_fl if kind == "f" else 0
         return fifths, ids, last_x, nat, [g for g in cand if id(g) in ids]
 
+    def _page_key(self, key_nat):
+        """A page is one piece: its key, printed in full on the systems
+        before (state "key_full" of them in a row), fills a system whose
+        opening key reads it short by one accidental (two, after two such
+        systems): a faint or unread accidental, where a key change would come
+        with naturals or a courtesy key the system before ends with. The key
+        then stays what it was."""
+        self.key_filled = False
+        k = self.state.get("fifths")
+        full = self.state.get("key_full") or 0
+        if not k or not full or not self.key_changes:
+            return
+        x_first = min(self.first_x.values()) if self.first_x else 1e9
+        opening = [i for i, kc in enumerate(self.key_changes) if kc[0] < x_first]
+        if not opening:
+            return
+        i = opening[-1]
+        xa, f, xe = self.key_changes[i]
+        if not f or f * k < 0 or abs(f) >= abs(k) or key_nat.get(xa, 0) \
+                or abs(k) - abs(f) > (2 if full >= 2 else 1):
+            return
+        self.key_changes[i] = (xa, k, xe)
+        self.key_filled = True
+        self.log.append(f"key {f} read short of the page's key {k} (printed in full on {full} systems before): {k}")
+
+    def _longer_key(self, lst, f0):
+        """The system's opening key when its staves read it differently
+        (lst: _key_run readings, (x, staff, fifths, ids, x end, naturals,
+        glyphs)) and f0 is the one most staves read: a longer key of the same
+        sign read on as many staves as read it shorter, its further
+        accidentals no note's (no head at their step right after them). One
+        staff losing a key accidental (a faint one, or one read a step off)
+        is a far likelier slip than a note's accidental falling at the key's
+        next place in the order of fifths. Regression: OLiMPiC dev, the bass
+        staff's run stopping at a faint sharp cut 4 sharps to 1 (the shorter
+        of two readings was taken)."""
+        if not f0:
+            return f0
+        same = [t for t in lst if t[2] * f0 > 0]
+        for f in sorted({t[2] for t in same if abs(t[2]) > abs(f0)}, key=abs, reverse=True):
+            sup = [t for t in same if abs(t[2]) >= abs(f) and self._key_tail_clean(t, abs(f0), abs(f))]
+            ref = [t for t in lst if not (t[2] * f0 > 0 and abs(t[2]) >= abs(f))]
+            if sup and len(sup) >= len(ref):
+                return f
+        return f0
+
+    def _key_tail_clean(self, t, a, b):
+        """The key accidentals a+1..b (in the order of fifths) of the reading
+        t stand where no note's would: no head at their step within 1.5
+        spaces to their right."""
+        il = self.il
+        s = t[1]
+        st = self.sys.staves[s]
+        gl = sorted((g for g in t[6] if g.cls != "acc_natural"), key=lambda g: g.cx)
+        # (the last ones of a run that skipped an unread accidental)
+        gl = gl[a:b] if abs(t[2]) > b else gl[max(0, len(gl) - (b - a)):]
+        for g in gl:
+            sf = st.step_f(g.cx, g.cy + ACC_YREF.get(g.cls, 0) * g.h)
+            if any(h.staff == s and -0.2 * il <= h.x0 - g.x1 <= 1.5 * il and abs(h.stepf - sf) <= 0.6
+                   for h in self.heads):
+                return False
+        return bool(gl)
+
     def _note_accidentals(self, glyphs, s):
         """Every accidental has a head at its step just to its right (a chord's
         accidentals stand in columns up to ~3 spaces before it)."""
@@ -1317,7 +1464,14 @@ class Assembler:
         the truth places are in that chord; the 30 headless stem pieces
         given a head all have a stem there in the truth. Regression: OLiMPiC
         dev, a triplet's chord read as an 8th and a quarter, its group then
-        no triplet."""
+        no triplet. A run-on across RUNON_LONG interlines or more needs
+        some ink along its column (RUNON_INK of the rows between the heads,
+        staff lines left out), and a chord of half notes takes no black head:
+        a black head an octave beyond the chord with no ink between is the
+        other voice's, its own stem a stub into a beam (bench, perfect
+        detections: 0011 0257 0268; on 120 OLiMPiC dev systems the 15
+        run-ons the truth can check are all right, those across 2.5
+        interlines or more with ink 0.34 to 0.88)."""
         il = self.il
         tol = 0.35 * il
         free = [h for h in self.heads if not h.stems and h.kind == "black" and not h.small]
@@ -1349,7 +1503,8 @@ class Assembler:
             else:
                 s.y0 = min(s.y0, h.y)
         for s in self.stems:
-            if not s.heads or s.dir not in ("up", "down"):
+            # a chord of half notes never takes a black head
+            if not s.heads or s.dir not in ("up", "down") or any(o.kind != "black" for o, _ in s.heads):
                 continue
             staves = {o.staff for o, _ in s.heads}
             while True:
@@ -1362,6 +1517,11 @@ class Assembler:
                     dy = (h.y - end) if s.dir == "up" else (end - h.y)
                     edge = h.x1 if s.dir == "up" else h.x0
                     if 0.3 * il <= dy <= 4.0 * il and abs(edge - s.x) <= tol and (best is None or dy < best[0]):
+                        if dy >= RUNON_LONG * il:
+                            a, b = (end, h.y) if s.dir == "up" else (h.y, end)
+                            ink = self._ink_along(s.x, a + 0.55 * il, b - 0.55 * il)
+                            if ink is not None and ink < RUNON_INK:
+                                continue
                         best = (dy, h)
                 if best is None:
                     break
@@ -1373,6 +1533,27 @@ class Assembler:
                     s.y1 = max(s.y1, h.y)
                 else:
                     s.y0 = min(s.y0, h.y)
+
+    def _ink_along(self, x, ya, yb):
+        """Share of the image rows between ya and yb where the column at x
+        is darker than the paper either side of it (0.5 interline off; rows
+        dark there too, staff and ledger lines, left out). None where it
+        cannot be told (too short, at the image's edge, all lines)."""
+        img = self.img
+        if img is None or img.ndim != 2:
+            return None
+        H, W = img.shape
+        y0, y1, xi = int(round(ya)), int(round(yb)), int(round(x))
+        c = max(3, int(round(0.5 * self.il)))
+        if y1 - y0 < 3 or y0 < 0 or y1 > H or xi - c - 1 < 0 or xi + c + 2 > W:
+            return None
+        col = img[y0:y1, xi - 1:xi + 2].min(1).astype(int)
+        side = np.minimum(img[y0:y1, xi - c - 1:xi - c + 2].min(1),
+                          img[y0:y1, xi + c - 1:xi + c + 2].min(1)).astype(int)
+        light = side >= np.median(side) - 30
+        if light.sum() < 3:
+            return None
+        return float((col[light] < side[light] - 30).mean())
 
     def _split_shared_stem_lines(self):
         """Two voices a unison (or the upper voice above) apart, heads offset so
@@ -2647,6 +2828,7 @@ class Assembler:
         # ---- voices, candidates, solve
         for m in measures:
             m.all_events = list(m.events)
+        self._simile_prep(measures, ts_taken)
         # (bars a meter is chosen by get the full search: _solve_measure)
         read_ts = bool(ts_taken)
         meter_open = bool(measures) and not read_ts and (
@@ -2688,6 +2870,13 @@ class Assembler:
         fx = res.key
         for (xa, f, xe) in self.key_changes:
             fx = f
+        # how many systems in a row printed the key in force in full (_page_key)
+        if fx != res.key:
+            key_full = 1                    # changed in the system
+        elif res.printed_key and not getattr(self, "key_filled", False):
+            key_full = (state.get("key_full") or 0) + 1 if res.key == state.get("fifths") else 1
+        else:
+            key_full = (state.get("key_full") or 0) if res.key == state.get("fifths") else 0
         # the meter in force at the system's end (or a courtesy time
         # signature after its last bar)
         tm, tsym = res.time, res.time_symbol
@@ -2715,8 +2904,10 @@ class Assembler:
         res.clef_src = [self.clef_src[s] for s in range(self.n)]
         res.clef_seen = [bool(self.clef_list.get(s)) for s in range(self.n)]
         clef_src = ["printed" if res.clef_seen[s] else res.clef_src[s] for s in range(self.n)]
-        self.state_out = {"clefs": last_clefs, "clef_src": clef_src, "fifths": fx, "time": tm, "time_symbol": tsym,
+        self.state_out = {"clefs": last_clefs, "clef_src": clef_src, "fifths": fx, "key_full": key_full,
+                          "time": tm, "time_symbol": tsym,
                           "ties": ties_out, "ottava": self.ottava_out,
+                          "tuplet_shapes": self._tuplet_shapes_out(measures),
                           "ending": getattr(self, "ending_out", None),
                           "meters": getattr(self, "meters_out", []),
                           "meter_unsure": getattr(self, "meter_unsure_out", False), **meter}
@@ -3006,12 +3197,23 @@ class Assembler:
         t = self._meter_from(best, compound, cands)
         for mi in range(n):
             solve(mi, t)
+        # simple or compound by the beam groups as the bars now read (a
+        # group read as a tuplet is no compound beat: 3/4 in unmarked
+        # triplets is no 6/8), with the systems' before
+        f3, f2 = self._beam_counts(measures)
+        f3, f2 = f3 + pb[0], f2 + pb[1]
+        if best in (3, 6) and (f3 > f2) != compound:
+            t1 = self._meter_from(best, f3 > f2, cands)
+            if t1 != t:
+                t = t1
+                for mi in range(n):
+                    solve(mi, t)
         res.time, res.time_symbol, res.time_inferred = t, None, True
         t2 = self._meter_from(tot[1][2], compound, cands)
         res.log.append(f"no time signature{' read' if cands else ''}: the bars read best in {t[0]}/{t[1]} "
                        f"(lead {lead:.1f} over {t2[0]}/{t2[1]}; beam groups {b3} compound, {b2} simple)")
         self.meter_pool_out = [[L.numerator, L.denominator, round(c, 3)] for L, c in sorted(pool.items())]
-        self.meter_beam_out = [b3, b2]
+        self.meter_beam_out = [f3, f2]
         self.meter_settled_out = lead >= METER_SETTLE
 
     @staticmethod
@@ -3882,6 +4084,64 @@ class Assembler:
                 out[e.chain] = e.x <= lim
         return out
 
+    def _simile_prep(self, measures, ts_taken):
+        """{shape: groups}: how many beam groups of each shape that could be
+        an unmarked tuplet the system has (groups under a printed number
+        left out), plus SIMILE_PRINTED where the shape was printed with its
+        number in this system or before, else as many as the systems before
+        read as tuplets (up to SIMILE_PRINTED; state "tuplet_shapes",
+        _tuplet_shapes_out): an inferred tuplet carries as far as it was
+        borne out. A time signature read here starts the carried shapes
+        afresh. Regression:
+        OLiMPiC dev, 3/4 in unmarked triplets read as 9/8 (each bar paid
+        for its triplets again); text agent's audit, most unprinted tuplets
+        missed sit in systems whose number was printed before."""
+        from collections import Counter
+        cnt, printed = Counter(), Counter()
+        for m in measures:
+            hints = [h for h in self._tuplet_hints(m, list(m.all_events)) if h.num is not None and h.events]
+            under = {id(e) for h in hints for e in h.events}
+            for h in hints:
+                printed[group_shape(h.events)] += 1
+            bg = {}
+            for e in m.all_events:
+                if e.kind == "chord" and not e.grace and e.beam_group is not None and e.cands \
+                        and id(e) not in under:
+                    bg.setdefault(e.beam_group, []).append(e)
+            for es in bg.values():
+                if len(es) < 2:
+                    continue
+                ws = [e.cands[0].written for e in es]
+                units = sum(ws) / min(ws)
+                if units.denominator == 1 and (int(units) % 3 == 0 or int(units) in (5, 7, 10)):
+                    cnt[group_shape(es)] += 1
+        carried = {} if ts_taken else {_shape_of_key(k): v for k, v in self.state.get("tuplet_shapes") or []}
+        self._simile = {sh: k + (SIMILE_PRINTED if printed.get(sh) else min(SIMILE_PRINTED, carried.get(sh, 0)))
+                        for sh, k in cnt.items()}
+        self._simile_carried, self._simile_printed = carried, printed
+
+    def _tuplet_shapes_out(self, measures):
+        """The shapes of the beam groups read as tuplets, with how many groups
+        bore each out (SIMILE_PRINTED for a printed number, one per group read
+        as a tuplet without one, at most SIMILE_PRINTED), after those carried
+        from the systems before, most recent last: what the next system's
+        _simile_prep carries."""
+        out = dict(getattr(self, "_simile_carried", None) or {})
+        for sh in getattr(self, "_simile_printed", None) or {}:
+            out.pop(sh, None)
+            out[sh] = SIMILE_PRINTED
+        for m in measures:
+            bg = {}
+            for e in m.events:
+                if e.kind == "chord" and not e.grace and e.beam_group is not None and e.cands:
+                    bg.setdefault(e.beam_group, []).append(e)
+            for es in bg.values():
+                if len(es) >= 2 and all(e.tuplet for e in es) and len({tuple(e.tuplet) for e in es}) == 1:
+                    sh = group_shape(es)
+                    k = out.pop(sh, 0)
+                    out[sh] = min(SIMILE_PRINTED, k + 1)
+        return [[_shape_key(sh), k] for sh, k in list(out.items())[-TUPLET_CARRY:]]
+
     def _solver_input(self, m, evs, chains):
         sev = []
         groups = {}
@@ -3903,7 +4163,7 @@ class Assembler:
                 if units.denominator == 1:
                     nu = int(units)
                     if nu % 3 == 0:
-                        opts.append(rhythm.GroupOpt(F(2, 3), (3, 2), feat={"brk_3": 1}))
+                        opts.append(rhythm.GroupOpt(F(2, 3), triplet_ratio(hint.events), feat={"brk_3": 1}))
                     if nu in (5, 10):
                         opts.append(rhythm.GroupOpt(F(4, 5), (5, 4), feat={"brk_5": 1}))
                     if nu == 7:
@@ -3963,13 +4223,17 @@ class Assembler:
         # Regression: OLiMPiC dev, 8th rest + two beamed 8ths four times a
         # bar, one marked "3": read straight with the bass skipping time, the
         # bars came to 5.5 beats and the system to 11/8
-        def shape(es_):
-            return tuple((e.kind, e.cands[0].written if e.cands else None) for e in sorted(es_, key=lambda e: e.x))
+        shape = group_shape
         from collections import Counter
         same = Counter(shape(es) for _, es, units, _ in cand if units.denominator == 1)
         for hint in hints:
             if hint.num is not None and shape(hint.events) in same:
                 same[shape(hint.events)] += 1
+        # ... and so do the system's groups of the shape, more so where its
+        # number was printed (here or in a system before): _simile_prep
+        for sh, k in (getattr(self, "_simile", None) or {}).items():
+            if sh in same:
+                same[sh] = max(same[sh], k)
         for b, es, units, extra in cand:
             # a digit over the middle of the group, past its beam (a tuplet
             # number the network took for a fingering, or scored low)
@@ -3987,7 +4251,7 @@ class Assembler:
             if units.denominator == 1:
                 nu = int(units)
                 if nu % 3 == 0:
-                    opts.append(uopt(F(2, 3), (3, 2), "utup_3"))
+                    opts.append(uopt(F(2, 3), triplet_ratio(es), "utup_3"))
                 if nu in (5, 10):
                     opts.append(uopt(F(4, 5), (5, 4), "utup_5"))
                 if nu == 7:
