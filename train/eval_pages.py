@@ -46,6 +46,10 @@ from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
+from primavista.threads import cap_blas  # noqa: E402
+
+cap_blas()                   # before NumPy loads: one BLAS thread, not a buffer per core
+
 DATA = os.environ.get("PRIMAVISTA_DATA") or os.path.join(os.path.dirname(HERE), "data")
 BENCH = os.path.join(DATA, "pagebench")
 REAL = os.path.join(DATA, "real_bench", "data")

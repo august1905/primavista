@@ -6,8 +6,6 @@ import os
 import sys
 import tempfile
 
-import cv2
-
 
 def read_files(files, out, staves=None, title=None, log=print, keep=None, report=None, model=None,
                pdf_mode="auto", split_partial_ties=False):
@@ -26,6 +24,8 @@ def read_files(files, out, staves=None, title=None, log=print, keep=None, report
     not a whole chord tied to the same chord note by note, in voices of their
     own (musicxml.build; for readers that join ties chord by chord). Returns
     (systems read, systems found)."""
+    import cv2
+
     from . import join, pages, reader, vector_pdf
     for p in files:
         if not p.lower().endswith(pages.PDF_EXTS + pages.IMAGE_EXTS):
@@ -100,6 +100,8 @@ def _warnings(rep, staves):
 
 
 def main(argv=None):
+    from .threads import cap_blas
+    cap_blas()                   # before NumPy loads (this module does not import it)
     ap = argparse.ArgumentParser(prog="primavista", description="Read printed sheet music into MusicXML.")
     ap.add_argument("files", nargs="+", help="page images (png, jpg, tif, webp, bmp) and PDFs, in order")
     ap.add_argument("-o", "--out", help="the score to write: .musicxml (default, next to the first page), "

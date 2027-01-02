@@ -52,6 +52,13 @@ class OnnxReader:
         # idle threads sleep instead of spinning: the assembler runs between
         # two networks and batch workers share the cores
         so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        # no CPU arena and no memory pattern: every system has its own input
+        # size, so the arena grows (by powers of two) to the largest one and
+        # keeps it, and a pattern is never reused. Without them a wide
+        # four-staff system peaks at half the memory (0.63 GB, not 1.20), the
+        # network 4% slower, the same numbers.
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
         so.log_severity_level = 3
         with open(path, "rb") as f:          # bytes: some builds can't open non-ASCII paths
             data = f.read()
@@ -101,6 +108,7 @@ class OnnxReader:
         hh, hw = (hn + 1) // 2, (wn + 1) // 2
         det = common.decode_heat(heat[0, :, :hh, :hw], reg[0, :, :hh, :hw], thr, max_objects)
         objs = common.objects(det, names, sx, sy, meta["net_interline"])
+        del heat, reg                        # what is left to do needs only the masks
         t3 = time.perf_counter()
 
         masks = {}

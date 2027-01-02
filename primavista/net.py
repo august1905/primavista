@@ -249,25 +249,41 @@ class ReaderNet(nn.Module):
 
     def forward(self, x, feats=False):
         """-> heat, reg, mask logits (and the stride-2 decoder features d2,
-        input of the PointHead, if feats)."""
+        input of the PointHead, if feats).
+
+        Each feature map is let go as soon as the last layer that reads it has
+        run, and without autograd the side mask is added in place: at its
+        peak the forward holds 269 bytes of tensors per input pixel, not 487,
+        the numbers the same to the bit (training keeps what autograd saved
+        either way)."""
         f1 = self.stem(x)
+        size = f1.shape[-2:]
         f2 = self.stages[0](f1)
         f4 = self.stages[1](f2)
         f8 = self.stages[2](f4)
         f16 = self.stages[3](f8)
         f32 = self.stages[4](f16)
         d = self.up16(f32, f16)
+        del f32, f16
         d = self.up8(d, f8)
+        del f8
         d = self.up4(d, f4)
+        del f4
         d2 = self.up2(d, f2)
+        del d, f2
         h = self.head(d2)
         heat = self.heat_out(h)
         reg = self.reg_out(h)
-        m = F.interpolate(self.mask_up(d2), size=f1.shape[-2:], mode="bilinear", align_corners=False)
-        mask = self.mask_head(torch.cat([m, f1], 1))
+        del h
+        m = torch.cat([F.interpolate(self.mask_up(d2), size=size, mode="bilinear", align_corners=False), f1], 1)
+        del f1
+        m = self.mask_head[0](m)             # its hidden layer takes the concatenation's place
+        mask = self.mask_head[1](m)
+        del m
         if self.side_mask is not None:
-            mask = mask + F.interpolate(self.side_mask(d2), size=f1.shape[-2:], mode="bilinear",
-                                        align_corners=False)
+            side = F.interpolate(self.side_mask(d2), size=size, mode="bilinear", align_corners=False)
+            mask = mask.add_(side) if not torch.is_grad_enabled() else mask + side
+            del side
         if feats:
             return heat, reg, mask, d2
         return heat, reg, mask
@@ -323,6 +339,28 @@ def resize_channels(a, size_wh, interp):
         r = cv2.resize(np.ascontiguousarray(a[:, :, i:i + 4]), size_wh, interpolation=interp)
         parts.append(r if r.ndim == 3 else r[:, :, None])
     return np.concatenate(parts, 2)
+
+
+def resize_split(a, size_wh, interp):
+    """The channels of resize_channels(a, size_wh, interp) apart, as a list
+    of (h, w) arrays: the same resizes (groups of 4 channels), each group
+    split as it comes, so the whole (h, w, C) result is never held at once."""
+    if a.ndim == 2:
+        a = a[:, :, None]
+    C = a.shape[2]
+    out = []
+    for i in range(0, C, 4):
+        g = a if C <= 4 else np.ascontiguousarray(a[:, :, i:i + 4])
+        r = cv2.resize(g, size_wh, interpolation=interp)
+        del g
+        if r.ndim == 2:
+            out.append(r)
+            continue
+        try:
+            out += list(cv2.split(r))
+        except cv2.error:                                     # builds limited in channels
+            out += list(np.moveaxis(r, 2, 0).copy())
+    return out
 
 
 def to_input(img_u8):
@@ -466,6 +504,8 @@ def _forward_tiled(model, x, max_pixels, tile_w, overlap, feats=False):
         mask[..., a:b] = m_[..., a - s:b - s]
         if feats:
             d2[..., a // 2:b // 2] = f_[..., (a - s) // 2:(b - s) // 2]
+            del f_
+        del h_, r_, m_                  # not held while the next tile runs
     if feats:
         return heat, reg, mask, d2
     return heat, reg, mask
@@ -775,6 +815,7 @@ def infer(model, img, interline=None, thresholds=None, want_masks=True, mask_dty
     # composed classes)
     alt = alternatives(hv, py, px, torch.from_numpy(det[:, 0].astype(np.int64)), alt_families(names))
     attrs = read_attrs(model, d2, det, py, px, names, il_net) if v2 else [None] * len(det)
+    del hv, rv, heat, reg, d2            # what is left to do needs only the masks
     objects = []
     for (c, cx, cy, bw, bh, sc), at, al in zip(det, attrs, alt):
         c = int(c)
@@ -789,16 +830,18 @@ def infer(model, img, interline=None, thresholds=None, want_masks=True, mask_dty
 
     masks = {}
     if want_masks:
-        # sigmoid at net resolution, then one multi-channel cv2 resize (HWC)
-        m = torch.sigmoid(mask[0].permute(1, 2, 0)[:hn, :wn])
+        # sigmoid at net resolution (in place: the logits are not needed
+        # again), then cv2 resizes of 4 channels (HWC) at a time
+        m = torch.sigmoid_(mask)[0].permute(1, 2, 0)[:hn, :wn]
         if mask_dtype == np.uint8:
-            m = (m * 255.0 + 0.5).to(torch.uint8)
+            m = m.mul_(255.0).add_(0.5).to(torch.uint8)
+        else:
+            m = m.contiguous()
+        del mask
         mn = np.ascontiguousarray(m.numpy())
-        big = resize_channels(mn, (W, H), cv2.INTER_LINEAR)
-        try:
-            chans = cv2.split(big)
-        except cv2.error:                                     # builds limited to 4 channels
-            chans = list(np.moveaxis(big, 2, 0).copy())
+        del m
+        chans = resize_split(mn, (W, H), cv2.INTER_LINEAR)
+        del mn
         masks = {name: chans[i] for i, name in enumerate(meta["mask_names"])}
     t4 = time.perf_counter()
     return {"objects": objects, "alts": alts, "masks": masks, "scale": s, "attrs": attrs,

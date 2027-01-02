@@ -6,7 +6,8 @@
 
 Glyph classes are the names of train/taxonomy.py (copied here: the runtime
 must not import train/). Masks are float32 probability maps in [0, 1] at
-image resolution, one per mask name.
+image resolution, one per mask name (the network's are kept as the uint8 it
+gives and handed out as float32: NetMasks).
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import json
 import math
 import os
 import random
+from collections.abc import MutableMapping
 
 import numpy as np
 import cv2
@@ -83,9 +85,62 @@ class Glyph:
         return f"<{self.cls} {self.cx:.1f},{self.cy:.1f} {self.w:.1f}x{self.h:.1f} {self.score:.2f}>"
 
 
+def u8_to_float(a):
+    """A uint8 mask (0-255) as float32 in [0, 1]: value / 255."""
+    return a.astype(np.float32) / 255.0
+
+
+_AT_LEAST = {}
+
+
+def _u8_at_least(thr):
+    """Per uint8 value v: u8_to_float(v) >= thr (the same test on the same
+    float32 numbers, for all 256 values at once)."""
+    k = float(thr)
+    if k not in _AT_LEAST:
+        _AT_LEAST[k] = u8_to_float(np.arange(256, dtype=np.uint8)) >= thr
+    return _AT_LEAST[k]
+
+
+class NetMasks(MutableMapping):
+    """The network's masks as it gives them, uint8 0-255, a quarter of the
+    memory of float32 (a system's sixteen masks at image resolution are the
+    largest thing a reading holds), handed out as float32 in [0, 1]
+    (u8_to_float, the numbers from_net always gave). raw: what is stored (a
+    mask set in its place stays as it is given)."""
+
+    def __init__(self, raw=None):
+        self.raw = dict(raw or {})
+
+    def __getitem__(self, name):
+        a = self.raw[name]
+        return u8_to_float(a) if a is not None and a.dtype == np.uint8 else a
+
+    def __setitem__(self, name, a):
+        self.raw[name] = a
+
+    def __delitem__(self, name):
+        del self.raw[name]
+
+    def __iter__(self):
+        return iter(self.raw)
+
+    def __len__(self):
+        return len(self.raw)
+
+
+def map_masks(masks, fn):
+    """fn applied to each stored mask (as stored: uint8 ones stay uint8),
+    in a container of the same kind."""
+    if isinstance(masks, NetMasks):
+        return NetMasks({k: fn(m) for k, m in masks.raw.items()})
+    return {k: fn(m) for k, m in masks.items()}
+
+
 class Detections:
-    """glyphs: [Glyph]; masks: {name: float32 HxW in [0,1]}; image: uint8
-    gray; truth: the sample's json when built from ground truth."""
+    """glyphs: [Glyph]; masks: {name: float32 HxW in [0,1]} (NetMasks for
+    the network's: kept as uint8, given out as float32); image: uint8 gray;
+    truth: the sample's json when built from ground truth."""
 
     def __init__(self, image, glyphs, masks, source="net", truth=None, interline=None):
         self.image = image
@@ -95,6 +150,13 @@ class Detections:
         self.truth = truth
         self.interline = interline
         self._bin = {}
+
+    def drop_caches(self):
+        """Forget the binary masks and the ink map made so far (made again,
+        the same, when next asked): a system kept to be assembled again
+        later holds only what they are made from."""
+        self._bin = {}
+        self._ink = None
 
     def mask(self, name):
         m = self.masks.get(name)
@@ -108,13 +170,14 @@ class Detections:
         (blur, a thin font, a faded scan) peaks below 0.5 and would vanish."""
         k = (name, thr)
         if k not in self._bin:
-            m = self.masks.get(name)
+            m = self.masks.raw.get(name) if isinstance(self.masks, NetMasks) else self.masks.get(name)
             if m is None:
                 self._bin[k] = None
             else:
-                b = m >= thr
+                u8 = m.dtype == np.uint8 and isinstance(self.masks, NetMasks)
+                b = np.take(_u8_at_least(thr), m) if u8 else m >= thr
                 if weak and name in LINE_MASKS and self.image is not None and m.shape == self.image.shape[:2]:
-                    w = (m >= weak) & ~b
+                    w = (np.take(_u8_at_least(weak), m) if u8 else m >= weak) & ~b
                     if w.any():
                         b |= w & self.ink()
                 self._bin[k] = b
@@ -132,8 +195,8 @@ class Detections:
 
 # --------------------------------------------------------------------------- network
 def from_net(out, image):
-    """net.infer(...) output -> Detections. Masks arrive as uint8 0-255 (or
-    float 0-1)."""
+    """net.infer(...) output -> Detections. Masks arrive as uint8 0-255 (kept
+    so, NetMasks) or float 0-1."""
     glyphs = []
     alts = out.get("alts") or [None] * len(out["objects"])
     cal = calibration()
@@ -145,10 +208,10 @@ def from_net(out, image):
             flags = {"alts": [(a, float(s), cal_alt(cal, name, a, s)) for a, s in (al or [])],
                      "p": cal_p(cal, name, score)}
         glyphs.append(Glyph(name, cx, cy, w, h, score, None, flags))
-    masks = {}
+    masks = NetMasks()
     for name, m in (out.get("masks") or {}).items():
         a = np.asarray(m)
-        masks[name] = a.astype(np.float32) / 255.0 if a.dtype == np.uint8 else a.astype(np.float32)
+        masks[name] = a if a.dtype == np.uint8 else a.astype(np.float32)
     return Detections(image, glyphs, masks, "net")
 
 

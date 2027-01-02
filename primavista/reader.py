@@ -429,6 +429,15 @@ def _apply(state, ov, n_staves):
     return st
 
 
+def _drop_caches(keep):
+    """A kept system's detections without their binary masks (made again
+    when assembled again): the revision window holds up to REVISE_WINDOW
+    systems, and these are as large as the masks."""
+    d = keep.get("dets")
+    if hasattr(d, "drop_caches"):
+        d.drop_caches()
+
+
 def _revise(window, st, out_dir, log, split_partial_ties=False):
     """Assemble again the window's systems from the first whose guess a later
     system settled, each from the state the one before now hands on; write
@@ -446,6 +455,7 @@ def _revise(window, st, out_dir, log, split_partial_ties=False):
         s_in = _apply(base, ov, n) if ov else _state_copy(base)
         t = time.perf_counter()
         res, cur, _ = _assemble.assemble(e["keep"]["dets"], state=s_in, system=e["keep"]["system"])
+        _drop_caches(e["keep"])
         e["tm"]["assemble"] = e["tm"].get("assemble", 0.0) + time.perf_counter() - t
         what = []
         if "clefs" in ov:
@@ -542,6 +552,7 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
             st.update(new_st)
             out[path] = [xml]
             if keep and (window or _guesses(res)):
+                _drop_caches(keep)
                 window.append({"path": path, "stem": stem, "st_in": st_in, "res": res, "keep": keep, "tm": tm,
                                "st_out": _state_copy(new_st)})
                 if len(window) >= REVISE_WINDOW or not _still_open(window, st):

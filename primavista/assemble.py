@@ -5719,7 +5719,7 @@ def close_seams(dets, system):
         return y - before[yi]
 
     img = dets.image[keep]
-    masks = {k: (m[keep] if m is not None and m.shape[0] == H else m) for k, m in dets.masks.items()}
+    masks = _d.map_masks(dets.masks, lambda m: m[keep] if m is not None and m.shape[0] == H else m)
     glyphs = []
     for gl in dets.glyphs:
         y0, y1 = map_y(gl.y0), map_y(gl.y1)

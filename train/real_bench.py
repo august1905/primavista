@@ -68,6 +68,9 @@ from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
+from primavista.threads import cap_blas  # noqa: E402
+
+cap_blas()                   # before NumPy loads: one BLAS thread, not a buffer per core
 
 SETS = {
     "olimpic_test": {"index": "olimpic_scanned", "split": "test", "kind": "system", "limit": 0,

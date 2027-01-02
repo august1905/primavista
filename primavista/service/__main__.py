@@ -13,6 +13,8 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--write-openapi", metavar="FILE", help="write the OpenAPI schema and exit")
     a = ap.parse_args(argv)
+    from ..threads import cap_blas
+    cap_blas()                   # before NumPy loads; the reader processes inherit it
     from .app import create_app, openapi_schema
     if a.write_openapi:
         with open(a.write_openapi, "w", encoding="utf-8", newline="\n") as f:

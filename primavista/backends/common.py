@@ -3,9 +3,9 @@ and OpenCV only (no torch): the input preparation, the tiling of wide
 chunks, the peak decoding of the class heatmaps and the mask resizing.
 
 These mirror primavista.net (the PyTorch reference: to_gray, resize_to,
-resize_channels, to_input, pad32, tile_starts, decode_heat, infer) step for
-step, so that a backend gives the same objects and masks as net.infer;
-tests/test_backends.py checks that they agree."""
+resize_channels, resize_split, to_input, pad32, tile_starts, decode_heat,
+infer) step for step, so that a backend gives the same objects and masks as
+net.infer; tests/test_backends.py checks that they agree."""
 from __future__ import annotations
 
 import math
@@ -62,6 +62,28 @@ def resize_channels(a, size_wh, interp):
     return np.concatenate(parts, 2)
 
 
+def resize_split(a, size_wh, interp):
+    """The channels of resize_channels(a, size_wh, interp) apart, as a list
+    of (h, w) arrays: the same resizes, each group of 4 split as it comes, so
+    the whole (h, w, C) result is never held at once (net.resize_split)."""
+    if a.ndim == 2:
+        a = a[:, :, None]
+    C = a.shape[2]
+    out = []
+    for i in range(0, C, 4):
+        g = a if C <= 4 else np.ascontiguousarray(a[:, :, i:i + 4])
+        r = cv2.resize(g, size_wh, interpolation=interp)
+        del g
+        if r.ndim == 2:
+            out.append(r)
+            continue
+        try:
+            out += list(cv2.split(r))
+        except cv2.error:                        # builds limited in channels
+            out += list(np.moveaxis(r, 2, 0).copy())
+    return out
+
+
 def to_input(img_u8):
     """uint8 gray (0 ink, 255 paper) -> float32 with ink = 1."""
     return (255.0 - img_u8.astype(np.float32)) * (1.0 / 255.0)
@@ -107,6 +129,7 @@ def forward_tiled(run, x, max_pixels, tile_w, overlap):
         heat[..., a // 2:b // 2] = h_[..., (a - s) // 2:(b - s) // 2]
         reg[..., a // 2:b // 2] = r_[..., (a - s) // 2:(b - s) // 2]
         mask[:, :, a:b] = m_[:, :, a - s:b - s]
+        del h_, r_, m_                       # not held while the next tile runs
     return heat, reg, mask
 
 
@@ -170,11 +193,6 @@ def objects(det, names, sx, sy, il_net):
 
 def masks_to_image(mask_u8, mask_names, W, H):
     """Net-resolution uint8 masks (h, w, M) -> {name: (H, W) uint8} at the
-    image's size (one multi-channel linear resize, as net.infer)."""
-    mn = np.ascontiguousarray(mask_u8)
-    big = resize_channels(mn, (W, H), cv2.INTER_LINEAR)
-    try:
-        chans = cv2.split(big)
-    except cv2.error:                        # builds limited to 4 channels
-        chans = list(np.moveaxis(big, 2, 0).copy())
+    image's size (linear resizes of 4 channels at a time, as net.infer)."""
+    chans = resize_split(np.ascontiguousarray(mask_u8), (W, H), cv2.INTER_LINEAR)
     return {name: chans[i] for i, name in enumerate(mask_names)}

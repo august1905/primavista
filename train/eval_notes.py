@@ -26,6 +26,10 @@ from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
+from primavista.threads import cap_blas  # noqa: E402
+
+cap_blas()                   # before NumPy loads: one BLAS thread, not a buffer per core
+
 DATA = os.environ.get("PRIMAVISTA_DATA") or os.path.join(os.path.dirname(HERE), "data")
 BENCH = os.environ.get("PRIMAVISTA_BENCH") or os.path.join(DATA, "bench")
 KINDS = ("clean", "scan", "video")
