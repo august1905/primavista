@@ -213,15 +213,15 @@ assert "numpy" not in sys.modules
 from primavista.threads import cap_blas
 first = cap_blas()
 import numpy
-print(first, cap_blas(), os.environ["OPENBLAS_NUM_THREADS"])
+print(first, cap_blas(), os.environ["OPENBLAS_NUM_THREADS"], os.environ["MIMALLOC_PURGE_DELAY"])
 """
 
 
 def test_blas_threads_are_capped_before_numpy_loads_unless_chosen():
-    env = {k: v for k, v in os.environ.items() if k != "OPENBLAS_NUM_THREADS"}
+    env = {k: v for k, v in os.environ.items() if k not in ("OPENBLAS_NUM_THREADS", "MIMALLOC_PURGE_DELAY")}
     out = subprocess.run([sys.executable, "-c", BLAS, str(ROOT)], capture_output=True, text=True, env=env,
                          timeout=120)
-    assert out.stdout.split() == ["True", "False", "1"], out.stdout + out.stderr
+    assert out.stdout.split() == ["True", "False", "1", "0"], out.stdout + out.stderr
     out = subprocess.run([sys.executable, "-c", BLAS, str(ROOT)], capture_output=True, text=True,
-                         env=dict(env, OPENBLAS_NUM_THREADS="4"), timeout=120)
-    assert out.stdout.split() == ["True", "False", "4"], out.stdout + out.stderr
+                         env=dict(env, OPENBLAS_NUM_THREADS="4", MIMALLOC_PURGE_DELAY="10"), timeout=120)
+    assert out.stdout.split() == ["True", "False", "4", "10"], out.stdout + out.stderr
