@@ -359,8 +359,10 @@ def read(source: Source | Sequence[Source], *, staves: int | None = None, title:
     log: called with progress lines (default: silent).
     report: a dict that gets the run's raw report, even when reading fails.
 
-    Raises ReadError when no music is found or no system can be read, and
-    ValueError for an input that is not an image or PDF."""
+    Raises ReadError when no music is found or no system can be read,
+    ValueError for an input that is not an image or PDF, and MemoryError
+    (reader.OutOfMemory) when the machine ran out of memory while reading,
+    also after reading the system again."""
     from . import cli, reader
     if pdf_mode not in PDF_MODES:
         raise ValueError(f"pdf_mode {pdf_mode!r}: use one of {', '.join(PDF_MODES)}")

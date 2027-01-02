@@ -22,6 +22,7 @@ then starts fresh but still carries state across its own images).
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 import threading
@@ -47,6 +48,30 @@ _lock = threading.Lock()
 
 class ReaderUnavailable(RuntimeError):
     """The model file is missing."""
+
+
+class OutOfMemory(MemoryError):
+    """The machine ran out of memory while reading (not something in the
+    image: read it again with more memory free)."""
+
+
+OOM_RETRIES = 2     # a chunk that ran out of memory is read again this many times, memory freed first
+OOM_WAIT = 2.0      # seconds before the first of them (doubled for the next)
+_OOM_WORDS = ("insufficient memory", "failed to allocate", "bad allocation", "bad_alloc", "out of memory",
+              "cannot allocate memory")
+
+
+def out_of_memory(e):
+    """Whether an exception is running out of memory, whichever library
+    raised it: MemoryError (Python, NumPy), OpenCV's cv2.error ("Insufficient
+    memory", "Failed to allocate"), ONNX Runtime ("bad allocation", "Failed to
+    allocate memory"), PyTorch ("out of memory")."""
+    if isinstance(e, MemoryError):
+        return True
+    if isinstance(e, (ValueError, TypeError, KeyError, IndexError, OSError)):
+        return False
+    msg = str(e).lower()
+    return any(w in msg for w in _OOM_WORDS)
 
 
 def model_path():
@@ -445,7 +470,11 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
     chunk that could not be read). check() is called between chunks (it may
     raise to cancel); progress(fraction, detail) after each chunk.
 
-    A chunk that cannot be read is never lost silently: it is logged, listed
+    Running out of memory is not the chunk's fault: the chunk is read again
+    (OOM_RETRIES times, memory freed first), and if memory is still short,
+    reading stops with OutOfMemory (a MemoryError) rather than leave a
+    placeholder where music is. Any other chunk that cannot be read is
+    never lost silently: it is logged, listed
     in `failures` (a list, if given: {"image", "index", "error"}) and, with
     placeholders=True, written as a placeholder system (one bar of rest per
     staff saying it was not read) in its place. expect: per image, what the
@@ -483,16 +512,26 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
         if readers[k] is not None:
             close()
         try:
-            gray = _dets.read_gray(path)
-            if gray is None:
-                raise ValueError("cannot read the image")
-            st_in = _state_copy(st)
-            keep = {}
-            if readers[k] is not None:
-                res, new_st, tm = readers[k].read(state=_state_copy(st), model=m, log=log)
-            else:
-                res, new_st, tm = read_array(gray, m, state=_state_copy(st), log=log,
-                                             expect=expect[k] if expect else None, keep=keep)
+            for attempt in range(OOM_RETRIES + 1):
+                try:
+                    gray = _dets.read_gray(path)
+                    if gray is None:
+                        raise ValueError("cannot read the image")
+                    st_in = _state_copy(st)
+                    keep = {}
+                    if readers[k] is not None:
+                        res, new_st, tm = readers[k].read(state=_state_copy(st), model=m, log=log)
+                    else:
+                        res, new_st, tm = read_array(gray, m, state=_state_copy(st), log=log,
+                                                     expect=expect[k] if expect else None, keep=keep)
+                    break
+                except Exception as e:     # out of memory for a moment (other programs): free some, again
+                    if attempt == OOM_RETRIES or not out_of_memory(e):
+                        raise
+                    log(f"reader: {stem}: out of memory ({type(e).__name__}); reading it again")
+                    gray = keep = None
+                    gc.collect()
+                    time.sleep(OOM_WAIT * 2 ** attempt)
             t = time.perf_counter()
             xml = write_outputs(res, out_dir, stem, tm, source=os.path.basename(path))
             tm["write"] = time.perf_counter() - t
@@ -512,6 +551,11 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
         except Exception as e:     # one bad chunk never stops the others
             if type(e).__name__ in ("Cancelled", "KeyboardInterrupt"):
                 raise
+            if out_of_memory(e):       # ... but the machine's lack of memory stops them all, loudly
+                close()
+                raise OutOfMemory(f"out of memory reading system {k + 1} of {n} ({type(e).__name__}: {e}), "
+                                  f"also when read again {OOM_RETRIES} times; free memory (close other "
+                                  f"programs) and read it again") from e
             close()
             why = f"{type(e).__name__}: {e}"
             log(f"reader: {stem} failed: {why}")

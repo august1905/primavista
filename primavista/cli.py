@@ -73,7 +73,7 @@ def read_files(files, out, staves=None, title=None, log=print, keep=None, report
             s["read"], s["error"] = False, f["error"]
             rep["failures"].append({"system": s["index"], "page": s["page"], "error": f["error"]})
         if len(fails) == len(images):
-            raise ValueError("no system could be read")
+            raise ValueError(f"no system could be read (system 1: {fails[0]['error']})")
         good = [x for im in images for x in got[im]]
         join.join(good, out, title or found_title)
     return len(images) - len(fails), len(images)
@@ -134,7 +134,7 @@ def main(argv=None):
         score = api.read(a.files, staves=a.staves, title=a.title, backend=a.backend, keep=a.keep,
                          doubt_below=a.doubt_below, pdf_mode=a.pdf_mode, log=print, report=rep)
         score.save(out, doubt=a.doubt)
-    except (ValueError, RuntimeError, OSError) as e:
+    except (ValueError, RuntimeError, OSError, MemoryError) as e:
         print(f"primavista: {e}", file=sys.stderr)
         _write_report(a.report, rep, error=str(e))
         return 1
