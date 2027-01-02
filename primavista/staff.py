@@ -272,44 +272,139 @@ def find_staves(gray, line_mask=None, il_hint=CANON_S, min_frac=0.25):
     return System(staves, W, H, float(np.median(ils)) if ils else il)
 
 
-def _measure_staff(ev, gray, profs, centers, sw, t0, il):
-    """Lines of the staff whose top line is near row t0, measured per strip."""
+def _strip_lines(p, cb, H, il, lo, hi):
+    """One strip's five line rows for a staff whose top line lies in rows
+    lo..hi: (comb row, rows with None for a line not measured) or None."""
+    lo, hi = int(max(0, lo)), int(min(H - 1, hi))
+    if hi <= lo:
+        return None
+    y0 = lo + int(np.argmax(cb[lo:hi + 1]))
+    if cb[y0] < 5 * 0.35:
+        return None
+    # refine each line by the centroid of its peak near the comb guess
+    ok = []
+    for i in range(5):
+        g = y0 + i * il
+        a, b = int(max(0, np.floor(g - 0.3 * il))), int(min(H, np.ceil(g + 0.3 * il) + 1))
+        w = p[a:b]
+        if w.size == 0 or w.max() < 0.3:      # (a staff cut by the image's edge)
+            ok.append(None)
+            continue
+        w = np.where(w >= 0.5 * w.max(), w, 0)
+        ok.append(float((np.arange(a, b) * w).sum() / w.sum()))
+    if sum(o is not None for o in ok) < 4:
+        return None
+    # a beam or a run of ledger notes lying along a line pulls its
+    # centroid: lines off the strip's even spacing are not measured here
+    vi = [i for i in range(5) if ok[i] is not None]
+    dd = [(ok[j] - ok[i]) / (j - i) for i, j in zip(vi, vi[1:])]
+    dm = float(np.median(dd))
+    org = [ok[i] - i * dm for i in vi]
+    om = float(np.median(org))
+    for i, o in zip(vi, org):
+        if abs(o - om) > 0.15 * il:
+            ok[i] = None
+    if sum(o is not None for o in ok) < 3:
+        return None
+    return y0, ok
+
+
+DRIFT = 0.3     # spaces a strip's top line may lie off the staff's start row before the lines are followed
+SMEAR = 0.15    # spaces a line may climb or fall across one strip before the lines are followed
+
+
+def _sheared_profile(ev, cx, sw, slope):
+    """A strip's row profile taken along lines of the given slope (rows per
+    column) through its centre column cx: a line that climbs across the strip
+    still makes one sharp peak."""
     H, W = ev.shape
+    xa, xb = int(max(0, round(cx - sw / 2))), int(min(W, round(cx + sw / 2)))
+    cols = np.arange(xa, xb)
+    off = np.round(slope * (cols - cx)).astype(int)
+    rows = np.clip(np.arange(H)[:, None] + off[None, :], 0, H - 1)
+    return ev[rows, cols[None, :]].mean(1)
+
+
+def _drifts(found, centers, t0, il, sw):
+    """Whether the strips' top lines lie off the start row (a tilted staff) or
+    climb or fall at an end of the staff (a bend), enough that strips search
+    in the wrong rows or see their lines smeared."""
+    idx = [k for k, f in enumerate(found) if f is not None]
+    if any(abs(found[k][0] - t0) > DRIFT * il for k in idx):
+        return True
+    for end, beyond in ((idx[:4], idx[0] - 1 if idx else -1), (idx[-4:], idx[-1] + 1 if idx else -1)):
+        if len(end) >= 3:
+            a = np.polyfit([centers[k] for k in end], [found[k][0] for k in end], 1)[0]
+            # (half that where the strips beyond this end lost the staff)
+            lost = 0 <= beyond < len(found)
+            if abs(a) * sw > (0.5 if lost else 1.0) * SMEAR * il:
+                return True
+    return False
+
+
+def _thin_ink(gray, ev, il):
+    """Line evidence for lines at any slope: ink rows that are thin from top
+    to bottom (beams, heads, stems and text strokes thicker than 0.4 space
+    are left out), joined with the level-line evidence. The level evidence
+    keeps only runs 2.5 spaces long, which a line that climbs loses."""
+    ink = (gray < 200).astype(np.uint8)
+    kt = max(3, int(round(0.4 * il)))
+    thick = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, kt)))
+    return np.maximum(ev, (ink & (1 - thick)).astype(np.float32))
+
+
+def _follow_lines(thin, profs, combs, centers, sw, H, il, found):
+    """The strips measured again, each searched near where its neighbours
+    put the top line and along their slope (a straight-line fit through the
+    last few strips on the side walked from), out from the strip that
+    measured best. For lines that tilt or bend away from the staff's start
+    row by more than the fixed search window, which loses them, or takes the
+    comb a line off for them (every row a line off: pitches a third off)."""
+    good = [k for k, f in enumerate(found) if f is not None]
+    if not good:
+        return found
+    anchor = max(good, key=lambda k: combs[k][found[k][0]])
+    out = [None] * len(found)
+    out[anchor] = found[anchor]
+    for step in (1, -1):
+        seen = [(centers[anchor], float(found[anchor][0]))]
+        k = anchor + step
+        while 0 <= k < len(found):
+            pts = seen[-4:]
+            slope = 0.0
+            if len(pts) >= 2:
+                slope, b = np.polyfit([x for x, _ in pts], [y for _, y in pts], 1)
+                pred = slope * centers[k] + b
+            else:
+                pred = pts[-1][1]
+            p, cb = profs[k], combs[k]
+            if abs(slope) * sw > 0.5 * SMEAR * il:
+                p = _sheared_profile(thin, centers[k], sw, slope)
+                cb = _comb(p, il)
+            r = _strip_lines(p, cb, H, il, round(pred - 0.5 * il), round(pred + 0.5 * il))
+            if r is not None:
+                out[k] = r
+                seen.append((centers[k], float(r[0])))
+            k += step
+    return out
+
+
+def _measure_staff(ev, gray, profs, centers, sw, t0, il):
+    """Lines of the staff whose top line is near row t0, measured per strip:
+    in a window about t0, or, where the lines drift from it (a tilted or
+    bent staff), following them strip by strip (_follow_lines)."""
+    H, W = ev.shape
+    combs = [_comb(p, il) for p in profs]
+    found = [_strip_lines(p, cb, H, il, t0 - 0.6 * il, t0 + 0.6 * il) for p, cb in zip(profs, combs)]
+    ev_ends = ev
+    if _drifts(found, centers, t0, il, sw):
+        ev_ends = _thin_ink(gray, ev, il)
+        found = _follow_lines(ev_ends, profs, combs, centers, sw, H, il, found)
     pts = [[] for _ in range(5)]                          # (x, y) per line
-    for p, cx in zip(profs, centers):
-        lo, hi = int(max(0, t0 - 0.6 * il)), int(min(H - 1, t0 + 0.6 * il))
-        cb = _comb(p, il)
-        if hi <= lo:
+    for f, cx in zip(found, centers):
+        if f is None:
             continue
-        y0 = lo + int(np.argmax(cb[lo:hi + 1]))
-        if cb[y0] < 5 * 0.35:
-            continue
-        # refine each line by the centroid of its peak near the comb guess
-        ok = []
-        for i in range(5):
-            g = y0 + i * il
-            a, b = int(max(0, np.floor(g - 0.3 * il))), int(min(H, np.ceil(g + 0.3 * il) + 1))
-            w = p[a:b]
-            if w.size == 0 or w.max() < 0.3:      # (a staff cut by the image's edge)
-                ok.append(None)
-                continue
-            w = np.where(w >= 0.5 * w.max(), w, 0)
-            ok.append(float((np.arange(a, b) * w).sum() / w.sum()))
-        if sum(o is not None for o in ok) < 4:
-            continue
-        # a beam or a run of ledger notes lying along a line pulls its
-        # centroid: lines off the strip's even spacing are not measured here
-        vi = [i for i in range(5) if ok[i] is not None]
-        dd = [(ok[j] - ok[i]) / (j - i) for i, j in zip(vi, vi[1:])]
-        dm = float(np.median(dd))
-        org = [ok[i] - i * dm for i in vi]
-        om = float(np.median(org))
-        for i, o in zip(vi, org):
-            if abs(o - om) > 0.15 * il:
-                ok[i] = None
-        if sum(o is not None for o in ok) < 3:
-            continue
-        for i, y in enumerate(ok):
+        for i, y in enumerate(f[1]):
             if y is not None:
                 pts[i].append((cx, y))
     support = [len(p) for p in pts]
@@ -390,7 +485,7 @@ def _measure_staff(ev, gray, profs, centers, sw, t0, il):
     hit_ev = np.zeros(W, np.int32)
     for i in range(5):
         r = np.clip(np.round(ys[i]).astype(int), 1, H - 2)
-        v = np.maximum(np.maximum(ev[r, cols], ev[r - 1, cols]), ev[r + 1, cols])
+        v = np.maximum(np.maximum(ev_ends[r, cols], ev_ends[r - 1, cols]), ev_ends[r + 1, cols])
         hit_ev += (v > 0.5).astype(np.int32)
     good = np.nonzero(hit_ev[x0:x1 + 1] >= 3)[0]
     if len(good):
