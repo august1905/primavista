@@ -421,7 +421,9 @@ def main():
     ap.add_argument("--ablate", action="store_true", help="also fit the trees without each feature group")
     ap.add_argument("--save", help="write the --choose selector, fitted on every labelled bar of the fitting "
                                    "set, to this JSON")
-    ap.add_argument("--load", help="apply a selector saved by --save (no fitting) as the reading 'loaded'")
+    ap.add_argument("--load", action="append", default=[], metavar="[NAME=]PATH",
+                    help="apply a selector saved by --save (no fitting) as the reading NAME (default 'loaded', "
+                         "then 'loaded2', ...); repeatable, to pair two frozen selectors on one set")
     ap.add_argument("--pair", action="append", default=[], metavar="A:B",
                     help="also compare reading B with reading A, paired by piece (repeatable)")
     ap.add_argument("--models", help="fit only these selectors (comma-separated), e.g. the one frozen for a test "
@@ -461,11 +463,14 @@ def main():
         if unknown:
             raise SystemExit(f"unknown selectors {unknown}: {sorted(models)}")
         models = {n: models[n] for n in want}
-    if a.load:
-        with open(a.load, encoding="utf-8") as f:
+    loaded = []
+    for k, spec in enumerate(a.load):
+        name, path = spec.split("=", 1) if "=" in spec else ("loaded" if k == 0 else f"loaded{k + 1}", spec)
+        with open(path, encoding="utf-8") as f:
             saved = Saved(json.load(f))
         for r, q in zip(allrows, saved.prob(matrix(allrows, saved.feats))):
-            r.setdefault("p", {})["loaded"] = float(q)
+            r.setdefault("p", {})[name] = float(q)
+        loaded.append(name)
     if a.save:
         m = fit(all_models[a.choose], fit_rows if fit_rows is not None else allrows)
         with open(a.save, "w", encoding="utf-8") as f:
@@ -493,7 +498,7 @@ def main():
         SWAP: lambda r: r["f"]["det_adds"] > r["f"]["seq_adds"],
         "label_oracle": lambda r: r["label"] is not None and r["label"]["eD"] < r["label"]["eS"],
     }
-    for name in list(models) + (["loaded"] if a.load else []):
+    for name in list(models) + loaded:
         readings[name] = (lambda r, n=name: r.get("p", {}).get(n, 0.0) > 0.5)
     excl = set()
     if a.exclude:
