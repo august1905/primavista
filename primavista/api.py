@@ -340,7 +340,7 @@ def _build(rep, work, xml_text, model, timing, names, below, log):
 def read(source: Source | Sequence[Source], *, staves: int | None = None, title: str | None = None,
          backend: str | None = None, model: str | None = None, doubt_below: float = _doubt.DEFAULT_BELOW,
          pdf_mode: str = "auto", keep: str | None = None, log: Callable[[str], Any] | None = None,
-         report: dict | None = None) -> Score:
+         report: dict | None = None, split_partial_ties: bool = False) -> Score:
     """Read printed music into a Score.
 
     source: a file path (image: png, jpg, tif, bmp, webp; or a PDF), bytes of
@@ -358,6 +358,10 @@ def read(source: Source | Sequence[Source], *, staves: int | None = None, title:
     keep: a folder that also gets each system's image and reading.
     log: called with progress lines (default: silent).
     report: a dict that gets the run's raw report, even when reading fails.
+    split_partial_ties: write a tie that is not a whole chord tied to the
+        same chord as separate notes in voices of their own (for readers
+        that join ties chord by chord, such as music21's stripTies); by
+        default the tie is written on the tied notes of the chord.
 
     Raises ReadError when no music is found or no system can be read,
     ValueError for an input that is not an image or PDF, and MemoryError
@@ -377,7 +381,8 @@ def read(source: Source | Sequence[Source], *, staves: int | None = None, title:
         work = keep or os.path.join(tmp, "work")
         out = os.path.join(tmp, "score.musicxml")
         try:
-            cli.read_files(paths, out, staves, title, log=say, keep=work, report=rep, model=m, pdf_mode=pdf_mode)
+            cli.read_files(paths, out, staves, title, log=say, keep=work, report=rep, model=m, pdf_mode=pdf_mode,
+                           split_partial_ties=split_partial_ties)
         except ValueError as e:
             if isinstance(e, ReadError) or not str(e).startswith(("no music", "no system")):
                 raise

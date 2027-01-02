@@ -75,7 +75,7 @@ script can jump to them.
         ...                                         # a Score, or the exception for that file
 
 `read` takes the command line's options as keywords (`staves`, `title`,
-`pdf_mode`, `backend`, `doubt_below`, `keep`) and raises `primavista.ReadError`
+`pdf_mode`, `backend`, `doubt_below`, `keep`, `split_partial_ties`) and raises `primavista.ReadError`
 when there is no music to read. A `Score` has `systems`, `bars` (number,
 confidence, notes, where it is on the page), `notes` (pitch, onset and duration
 in quarter notes, staff, voice), `pages` (how each was read) and `warnings`.
@@ -134,6 +134,13 @@ editor. If your scans are clean, try it too.
 | Written | notes, chords, rests, voices, accidentals, clefs and clef changes, key and time signatures, ties, tuplets, grace notes, beams, barlines, repeats, voltas with their printed numbers, multi-bar rests, octave lines (8va, 8vb, 15ma, 15mb), slurs, staccato, accent, tenuto, marcato, fermatas, trills and other ornaments, arpeggios, tremolos, breath marks and caesuras, hairpins, pedal marks, segno and coda; dynamics, tempo marks and metronome marks, other words (D.C., D.S., Fine and To Coda also as jumps), chord symbols, lyrics (with their verses and hyphens) and fingerings, read by a small text reader (which also reads tuplet numbers for the rhythm) |
 | Checked, not written | bar numbers (a printed number that differs from the count is reported) |
 | Used, not written | braces and brackets (to group staves into lines) |
+
+Ties are written as MusicXML has them, on the tied notes: a chord of which only
+some notes are tied on stays one chord. music21 reads that as written, but its
+`stripTies` (and its MIDI export) joins ties chord by chord and lengthens the whole
+chord; join ties by pitch instead (`Chord.getTie(pitch)`), or use `to_midi()`, which
+does. `--split-partial-ties` (`split_partial_ties=True`) writes such ties as
+separate notes in voices of their own, for readers that join chord by chord.
 
 ## What it doesn't do
 

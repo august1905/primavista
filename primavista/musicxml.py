@@ -211,8 +211,13 @@ def _move(m_el, tag, d, voice=None, staff=None):
             _el(e, "staff", staff)
 
 
-def build(res, title=None, software="primavista"):
-    """ElementTree root of the MusicXML of a solved system."""
+def build(res, title=None, software="primavista", split_partial_ties=False):
+    """ElementTree root of the MusicXML of a solved system. A chord of which
+    only some notes are tied is written as MusicXML has it: a tie on the
+    tied notes. split_partial_ties (a compatibility option for readers that
+    join ties chord by chord, see _tie_splits): write each tie that is not a
+    whole chord tied to the same chord as notes of their own, in voices of
+    their own."""
     D = divisions(res)
     il = res.interline or 20.0
     root = ET.Element("score-partwise", version="4.0")
@@ -227,7 +232,7 @@ def build(res, title=None, software="primavista"):
     _el(sp, "part-name", "Piano")
     part = _el(root, "part", id="P1")
     clefs_now = list(res.clefs)
-    tie_split = _tie_splits(res)
+    tie_split = _tie_splits(res) if split_partial_ties else set()
     for mi, m in enumerate(_with_rest_bars(res)):
         attrs_m = {"number": mi + (0 if res.measures[0].pickup else 1)}
         if m.pickup:
@@ -392,12 +397,14 @@ def _with_rest_bars(res):
 
 
 def _tie_splits(res):
-    """Ids of the tied notes to write apart from their chords. Readers that
-    join ties chord by chord (music21's stripTies; score.read_chunk joins
-    note to note) join a chord tied whole to the same chord right, but lengthen the
-    whole chord when one of its notes is tied to a single note and count a
-    note twice when a chord is tied to a different chord. A tie that is not
-    chord-to-same-chord is therefore written note to note."""
+    """Ids of the tied notes to write apart from their chords, when asked to
+    (build's split_partial_ties). Readers that join ties chord by chord
+    (music21's stripTies) join a chord tied whole to the same chord right,
+    but lengthen the whole chord when one of its notes is tied to a single
+    note and count a note twice when a chord is tied to a different chord;
+    this option writes every other tie note to note, at the cost of voices
+    the page does not have (readers that join ties note by note, such as
+    export/midi.py, need no split)."""
     ev_of = {}
     for m in res.measures:
         for e in m.events:
@@ -471,8 +478,8 @@ def _split_tied_chords(events, split):
     return out
 
 
-def write(res, path, title=None):
-    return write_root(build(res, title), path)
+def write(res, path, title=None, split_partial_ties=False):
+    return write_root(build(res, title, split_partial_ties=split_partial_ties), path)
 
 
 def write_root(root, path):

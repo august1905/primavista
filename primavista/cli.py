@@ -10,7 +10,7 @@ import cv2
 
 
 def read_files(files, out, staves=None, title=None, log=print, keep=None, report=None, model=None,
-               pdf_mode="auto"):
+               pdf_mode="auto", split_partial_ties=False):
     """Read the pages in `files` (images, PDFs), in order, as one score.
     staves: staves per system, a hint (None: found from what joins them on
     the page). keep: a folder that gets every system's image and reading. report: a
@@ -22,7 +22,10 @@ def read_files(files, out, staves=None, title=None, log=print, keep=None, report
     (always from pixels).
     A system that cannot be read stands in the score as a placeholder bar
     saying so; it is never dropped. model: a loaded model (default: the
-    shipped one, reader.load_model). Returns (systems read, systems found)."""
+    shipped one, reader.load_model). split_partial_ties: write ties that are
+    not a whole chord tied to the same chord note by note, in voices of their
+    own (musicxml.build; for readers that join ties chord by chord). Returns
+    (systems read, systems found)."""
     from . import join, pages, reader, vector_pdf
     for p in files:
         if not p.lower().endswith(pages.PDF_EXTS + pages.IMAGE_EXTS):
@@ -67,7 +70,8 @@ def read_files(files, out, staves=None, title=None, log=print, keep=None, report
             raise ValueError("no music found")
         fails = []
         got = reader.read_images(images, work, log=log, state={}, failures=fails, placeholders=True,
-                                 expect=expect, readers=readers, model=model)
+                                 expect=expect, readers=readers, model=model,
+                                 split_partial_ties=split_partial_ties)
         for f in fails:
             s = rep["systems"][f["index"]]
             s["read"], s["error"] = False, f["error"]
@@ -120,6 +124,10 @@ def main(argv=None):
     ap.add_argument("--pdf-mode", choices=("auto", "vector", "raster"), default="auto",
                     help="born-digital PDFs: read from their vectors when they name their symbols (auto), "
                          "whenever they have vector staves (vector), or always from pixels (raster)")
+    ap.add_argument("--split-partial-ties", action="store_true",
+                    help="write a tie that is not a whole chord tied to the same chord (one note of a chord "
+                         "tied on) as separate notes in voices of their own, for readers that join ties chord "
+                         "by chord such as music21's stripTies (default: a tie on the tied notes of the chord)")
     a = ap.parse_args(argv)
     out = a.out or os.path.splitext(a.files[0])[0] + ".musicxml"
     from . import api, export
@@ -132,7 +140,8 @@ def main(argv=None):
     rep = {}
     try:
         score = api.read(a.files, staves=a.staves, title=a.title, backend=a.backend, keep=a.keep,
-                         doubt_below=a.doubt_below, pdf_mode=a.pdf_mode, log=print, report=rep)
+                         doubt_below=a.doubt_below, pdf_mode=a.pdf_mode, log=print, report=rep,
+                         split_partial_ties=a.split_partial_ties)
         score.save(out, doubt=a.doubt)
     except (ValueError, RuntimeError, OSError, MemoryError) as e:
         print(f"primavista: {e}", file=sys.stderr)

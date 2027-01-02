@@ -278,13 +278,13 @@ def report(res, timing=None, source=None, readings=None):
             "timing": {k: round(v, 4) for k, v in (timing or {}).items()}}
 
 
-def write_outputs(res, out_dir, stem, timing=None, source=None):
+def write_outputs(res, out_dir, stem, timing=None, source=None, split_partial_ties=False):
     """<stem>.musicxml (the reading), <stem>.reader.json and, for the bars
     with readings that sound different (Measure.readings),
     <stem>.alt<k>.musicxml: the system with each such bar read its k-th
-    other way (k = 1..3)."""
+    other way (k = 1..3). split_partial_ties: musicxml.build's."""
     xml = os.path.join(out_dir, stem + ".musicxml")
-    _mx.write(res, xml)
+    _mx.write(res, xml, split_partial_ties=split_partial_ties)
     readings = {}
     for k in range(1, _assemble.N_READINGS + 1):
         got = _assemble.reading_result(res, k)
@@ -292,7 +292,7 @@ def write_outputs(res, out_dir, stem, timing=None, source=None):
             break
         alt, bars = got
         name = f"{stem}.alt{k}.musicxml"
-        _mx.write(alt, os.path.join(out_dir, name))
+        _mx.write(alt, os.path.join(out_dir, name), split_partial_ties=split_partial_ties)
         for i in bars:
             readings.setdefault(i, []).append((k, name, alt.measures[i]))
     with open(os.path.join(out_dir, stem + ".reader.json"), "w", encoding="utf-8") as f:
@@ -429,7 +429,7 @@ def _apply(state, ov, n_staves):
     return st
 
 
-def _revise(window, st, out_dir, log):
+def _revise(window, st, out_dir, log, split_partial_ties=False):
     """Assemble again the window's systems from the first whose guess a later
     system settled, each from the state the one before now hands on; write
     their outputs again. Returns the state after the window."""
@@ -457,7 +457,8 @@ def _revise(window, st, out_dir, log):
             alt = os.path.join(out_dir, f"{e['stem']}.alt{k}.musicxml")
             if os.path.exists(alt):
                 os.remove(alt)
-        write_outputs(res, out_dir, e["stem"], e["tm"], source=os.path.basename(e["path"]))
+        write_outputs(res, out_dir, e["stem"], e["tm"], source=os.path.basename(e["path"]),
+                      split_partial_ties=split_partial_ties)
         if what:
             log(f"reader: {e['stem']}: read again ({', '.join(what)}, as a later system showed)")
     return cur
@@ -465,7 +466,7 @@ def _revise(window, st, out_dir, log):
 
 # ----------------------------------------------------------------------------- many chunks
 def read_images(images, out_dir, log=print, check=None, progress=None, state=None, model=None,
-                failures=None, placeholders=False, expect=None, readers=None):
+                failures=None, placeholders=False, expect=None, readers=None, split_partial_ties=False):
     """Read chunk images into MusicXML. Returns {image: [xml path]} ([] for a
     chunk that could not be read). check() is called between chunks (it may
     raise to cancel); progress(fraction, detail) after each chunk.
@@ -484,7 +485,8 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
     running on from the lost chunk (after_failure). readers: per image, None
     or an object whose read(state, model, log) reads the chunk another way
     (vector_pdf.SystemCrop: a PDF's vectors) and whose needs_model says if
-    it uses the network."""
+    it uses the network. split_partial_ties: musicxml.build's (compatibility
+    option, off by default)."""
     os.makedirs(out_dir, exist_ok=True)
     readers = readers or [None] * len(images)
     if model is not None or any(r is None or r.needs_model for r in readers):
@@ -499,7 +501,7 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
 
     def close():
         if window:
-            new = _revise(window, st, out_dir, log)
+            new = _revise(window, st, out_dir, log, split_partial_ties)
             if new is not st:
                 st.clear()
                 st.update(new)
@@ -533,7 +535,8 @@ def read_images(images, out_dir, log=print, check=None, progress=None, state=Non
                     gc.collect()
                     time.sleep(OOM_WAIT * 2 ** attempt)
             t = time.perf_counter()
-            xml = write_outputs(res, out_dir, stem, tm, source=os.path.basename(path))
+            xml = write_outputs(res, out_dir, stem, tm, source=os.path.basename(path),
+                                split_partial_ties=split_partial_ties)
             tm["write"] = time.perf_counter() - t
             st.clear()
             st.update(new_st)
