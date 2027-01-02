@@ -5,7 +5,8 @@ bars. A reader that then writes them as plain notes makes voices longer than
 their bar: six "eighths" in a 2/4 bar. This rule takes a system's tokens and,
 for every voice that runs past its bar, looks for groups of three equal notes
 or rests that, read as triplets, make the voice end exactly at the bar's
-length. Six 16ths or 32nds beamed alone become one sextuplet (6in4).
+length. Six 16ths or 32nds beamed alone become one sextuplet (6in4); rests
+before the beam count in (a tuplet's rest is mostly its first).
 
     toks = infer_tuplets(tokens)        # one system's LMX tokens -> the same, with tuplets
     toks, n = infer_tuplets(tokens, report=True)   # n: groups made tuplets
@@ -13,7 +14,10 @@ length. Six 16ths or 32nds beamed alone become one sextuplet (6in4).
 The bar's length comes, most certain first, from:
 1. the time signature written in the system (carried to the following bars);
 2. the bar itself: some of its voices end at a common length and the longer
-   ones can be made to end there;
+   ones can be made to end there. A backup that lands inside the bar after a
+   voice that started at the bar line says how long the reader takes the bar
+   to be (a backup goes back to the bar line in this notation), so its
+   length is the one tried;
 3. the system: a length that 1 or 2 found in other bars of the system, or
    that a bar of the system without any three-note group shows, given to a
    bar whose voices all end at one longer length.
@@ -24,10 +28,16 @@ same there.
 A group is made a tuplet only if all three notes have the same written
 value (eighth, 16th or 32nd; no dots, no tuplet yet), it starts where a
 triplet of that value can start (a multiple of its own length from the bar
-start), its beamed notes belong to one beam, and the voice then ends at the
+start), its beams split into such groups (a beam lies inside the group, or
+the group inside a beam that splits into threes from its first note: four
+beamed 16ths are no triplet and one more), and the voice then ends at the
 bar length exactly. Among several such choices, the one with the fewest
 groups that break a beam wins; a voice with no exact fit is left alone.
-Backups after a changed voice are recomputed. Standard library only.
+A backup as long as the bar goes back to the bar line even after a voice
+that ran past it (a reader that misses triplets still writes the bar's own
+backup, and the next voice would otherwise seem to start late and run past
+the bar too). Backups after a changed voice are recomputed. Standard library
+only.
 """
 from fractions import Fraction as F
 
@@ -70,17 +80,36 @@ def _duration_tokens(kind, d):
     return out if d == 0 else None
 
 
-def _lanes(groups):
+def _backup_runs(groups):
+    """Each run of backups with its total length: [(first index, last + 1, length)]."""
+    runs, i = [], 0
+    while i < len(groups):
+        if groups[i]["kind"] != "backup":
+            i += 1
+            continue
+        j, back = i, F(0)
+        while j < len(groups) and groups[j]["kind"] == "backup":
+            back += group_duration(groups[j]) or F(0)
+            j += 1
+        runs.append((i, j, back))
+        i = j
+    return runs
+
+
+def _lanes(groups, bar_len=None):
     """Split a bar's note groups into lanes: runs between backups.
     -> [{start, end: group index range, onsets: group index of each main
-    note/rest/forward, t0, t1: start and end time}]."""
+    note/rest/forward, t0, t1: start and end time}]. A backup run as long as
+    bar_len goes back to the bar line."""
     lanes, cur, t = [], None, F(0)
+    back_at = {i: back for i, _, back in _backup_runs(groups)}
     for i, g in enumerate(groups):
         if g["kind"] == "attr":
             continue
         d = group_duration(g) or F(0)
         if g["kind"] == "backup":
-            t, cur = max(F(0), t - d), None
+            to_bar_line = bar_len is not None and back_at.get(i) == bar_len
+            t, cur = F(0) if to_bar_line else max(F(0), t - d), None
             continue
         if cur is None:
             cur = {"start": i, "onsets": [], "t0": t, "t1": t}
@@ -113,6 +142,19 @@ def _beam_ids(groups, onsets):
     return ids
 
 
+def _tiles(beams, b, k, cnt):
+    """May onsets k..k+cnt-1 be a tuplet group as far as beam b goes? Yes if
+    the beam lies inside the group, or the group lies inside the beam and
+    the beam splits into such groups from its first note (a beam of four
+    16ths is not a triplet and one more)."""
+    members = [j for j, x in enumerate(beams) if x == b]
+    if members[0] >= k and members[-1] < k + cnt:
+        return True
+    span = members[-1] - members[0] + 1
+    return (members[0] <= k and k + cnt - 1 <= members[-1]
+            and span % cnt == 0 and (k - members[0]) % cnt == 0)
+
+
 def _convertible(g):
     return (g["kind"] not in ("backup", "forward", None) and g["root"] in TRIPLET_TYPES
             and not any(s in TMOD or s == "dot" for s in g["suffixes"]))
@@ -142,12 +184,20 @@ def _fit(groups, onsets, t0, length):
                 continue
             ids = {beams[j] for j in range(k, k + cnt) if beams[j] is not None}
             if cnt == 6:
-                # one sextuplet only for 16ths/32nds beamed alone as six
-                first, last = gs[0]["suffixes"], gs[-1]["suffixes"]
-                inner = any(s.startswith("beam:") for x in gs[1:-1] for s in x["suffixes"])
+                # one sextuplet only for 16ths/32nds beamed alone as six (rests
+                # before the beam count in: a tuplet's rest is mostly its first)
+                lead = 0
+                while lead < cnt - 2 and gs[lead]["kind"] == "rest" \
+                        and not any(s.startswith("beam:") for s in gs[lead]["suffixes"]):
+                    lead += 1
+                body = gs[lead:]
+                first, last = body[0]["suffixes"], body[-1]["suffixes"]
+                inner = any(s.startswith("beam:") for x in body[1:-1] for s in x["suffixes"])
                 if g["root"] not in SEXTUPLET_TYPES or "beam:begin" not in first \
                         or "beam:end" not in last or inner:
                     continue
+            elif not all(_tiles(beams, b, k, cnt) for b in ids):
+                continue
             yield (int(len(ids) > 1), (k, cnt, tok), k + cnt, t + span)
 
     def best(k, t):
@@ -190,10 +240,11 @@ def _apply(groups, lane, plan):
                 g["suffixes"].insert(at, mark)
 
 
-def _rebackup(old, new):
+def _rebackup(old, new, bar_len=None):
     """Recompute every run of backups after changed lanes: a backup that went
-    to time x of the lane before it goes to where x moved. -> new group list,
-    or None if a length cannot be written."""
+    to time x of the lane before it goes to where x moved (a run as long as
+    bar_len went to the bar line). -> new group list, or None if a length
+    cannot be written."""
     out, t_old, t_new, lane, i = [], F(0), F(0), {F(0): F(0)}, 0
     while i < len(new):
         g = new[i]
@@ -202,7 +253,7 @@ def _rebackup(old, new):
             while j < len(new) and new[j]["kind"] == "backup":
                 back += group_duration(old[j]) or F(0)
                 j += 1
-            target_old = max(F(0), t_old - back)
+            target_old = F(0) if bar_len is not None and back == bar_len else max(F(0), t_old - back)
             target_new = F(0) if target_old == 0 else lane.get(target_old)
             if target_new is None or target_new > t_new:
                 return None
@@ -248,6 +299,30 @@ def _bar_info(bar, meter):
             any(s in TMOD for g in notes for s in g["suffixes"]))
 
 
+def _backup_length(groups):
+    """The bar length the reader's backups show: the length of the backup
+    runs that land inside the bar (after a voice that ran past it), when
+    they all agree and it is a length that takes triplets; else None."""
+    lens, t, runs = set(), F(0), {i: (j, back) for i, j, back in _backup_runs(groups)}
+    i = 0
+    while i < len(groups):
+        g = groups[i]
+        if i in runs:
+            j, back = runs[i]
+            if t > back:
+                lens.add(back)
+            t, i = max(F(0), t - back), j
+            continue
+        if g["kind"] != "attr" and "grace" not in g["prefixes"] and "chord" not in g["prefixes"]:
+            t += group_duration(g) or F(0)
+        i += 1
+    return next(iter(lens)) if len(lens) == 1 and lens <= SIMPLE_LENGTHS else None
+
+
+def _bar_lanes(groups, length):
+    return [ln for ln in _lanes(groups, length) if ln["onsets"]]
+
+
 def _convert_bar(groups, lanes, length):
     """Make every lane longer than `length` end there. -> (new groups, number
     of tuplet groups) or None if any long lane has no exact fit."""
@@ -263,7 +338,7 @@ def _convert_bar(groups, lanes, length):
         made += len(plan)
     if not made:
         return None
-    new = _rebackup(groups, new)
+    new = _rebackup(groups, new, length)
     return (new, made) if new is not None else None
 
 
@@ -275,16 +350,20 @@ def infer_tuplets(tokens, report=False, rules=(1, 2, 3)):
         return (tokens, 0) if report else tokens
     head = tokens[:tokens.index("measure")]
     bars = split_measures(tokens)
-    meter, info = None, []
+    meter, info, shown = None, [], []
     for b in bars:
         groups, meter, lanes, has3, hastup = _bar_info(b, meter)
         full = F(meter[0] * 4, meter[1]) if meter else None
+        length = full if full is not None else (_backup_length(groups) if lanes else None)
+        if lanes and length is not None:
+            lanes = _bar_lanes(groups, length)     # backups as long as the bar go to the bar line
         info.append((groups, full, lanes, has3, hastup))
+        shown.append(length if full is None else None)
     out, made, evidence = [None] * len(bars), 0, set()
 
     def convert(k, length):
         nonlocal made
-        r = _convert_bar(info[k][0], info[k][2], length)
+        r = _convert_bar(info[k][0], _bar_lanes(info[k][0], length), length)
         if r:
             out[k], n = r
             made += n
@@ -300,7 +379,7 @@ def infer_tuplets(tokens, report=False, rules=(1, 2, 3)):
             if ends[-1] > full and 1 in rules and sum(ln["t1"] > full for ln in lanes) == 1:
                 convert(k, full)
         elif len(ends) > 1 and 2 in rules:
-            for length in ends[:-1]:
+            for length in ([shown[k]] if shown[k] in ends[:-1] else [] if shown[k] else ends[:-1]):
                 if length not in SIMPLE_LENGTHS or sum(ln["t1"] > length for ln in lanes) != 1:
                     continue
                 if convert(k, length):
