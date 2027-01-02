@@ -51,6 +51,7 @@ import torch.nn.functional as F  # noqa: E402
 from primavista.seq import tokens as T  # noqa: E402
 from primavista.seq.model import CONFIGS, Config, SeqReader, save  # noqa: E402
 import seq_gpu_aug as G  # noqa: E402
+import run_guard  # noqa: E402
 
 
 # ------------------------------------------------------------------ pretrained encoder
@@ -105,6 +106,45 @@ def init_convnext(model, path):
             put(blk.pw2.weight, sd[k + "block.5.weight"])
             put(blk.pw2.bias, sd[k + "block.5.bias"])
             put(blk.gamma, sd[k + "layer_scale"].flatten())
+    return n
+
+
+def init_encoder(model, path):
+    """Start the encoder from a licence-clean pretrained one (train/seq_pretrain.py:
+    the same Encoder trained on our own renders; weights named "enc.*"). With the
+    same encoder config (dims, depths, d_model, encoder layers, heads) every
+    encoder tensor is copied; otherwise the ConvNeXt trunk (stem, downsampling,
+    the first depths[i] blocks of each stage; dims must match) and the rest stays
+    random. -> number of tensors copied."""
+    import json as _json
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+    with safe_open(path, "pt") as f:
+        meta = f.metadata() or {}
+    src = Config.from_dict(_json.loads(meta["config"])) if "config" in meta else None
+    sd = {k[4:]: v for k, v in load_file(path).items() if k.startswith("enc.")}
+    if not sd:
+        raise ValueError(f"{path} holds no encoder weights (enc.*)")
+    cfg = model.cfg
+    same = src is not None and all(getattr(src, k) == getattr(cfg, k)
+                                   for k in ("dims", "depths", "d_model", "enc_layers", "heads", "ff_mult"))
+    own = model.enc.state_dict()
+    if same:
+        keys = list(own)
+    else:
+        if src is not None and tuple(src.dims) != tuple(cfg.dims):
+            raise ValueError(f"pretrained encoder dims {src.dims} do not fit {cfg.dims}")
+        keys = [k for k in own if k.startswith(("stem.", "downs.", "stages."))]
+    missing = [k for k in keys if k not in sd]
+    if missing:
+        raise ValueError(f"pretrained encoder lacks {missing[:5]}{'...' if len(missing) > 5 else ''}")
+    n = 0
+    with torch.no_grad():
+        for k in keys:
+            if tuple(own[k].shape) != tuple(sd[k].shape):
+                raise ValueError(f"pretrained {k} {tuple(sd[k].shape)} does not fit {tuple(own[k].shape)}")
+            own[k].copy_(sd[k].to(own[k].dtype))
+            n += 1
     return n
 
 
@@ -465,7 +505,8 @@ def _read_int(path, default):
         return default
 
 
-def evaluate(model, vals, device, bs=8, amp=None):
+def evaluate(model, vals, device, bs=8, amp=None, beat=None):
+    """beat: run_guard's heartbeat, renewed after every batch (an evaluation takes minutes)."""
     import seq_augment as A
     model.eval()
     eds = lens = exact = 0
@@ -487,6 +528,8 @@ def evaluate(model, vals, device, bs=8, amp=None):
                 torch.cuda.empty_cache()
             continue
         i += len(chunk)
+        if beat is not None:
+            beat[0] = time.time()
         for (x, gold, kind), o in zip(chunk, outs):
             pred = T.decode(o[0] + [T.EOS])
             ed = T.edit_distance(pred, gold)
@@ -551,6 +594,9 @@ def main():
     ap.add_argument("--init", default="", help="start from these weights (.safetensors)")
     ap.add_argument("--pretrained", default="",
                     help="start the encoder from torchvision's ImageNet ConvNeXt weights (.pth; configs *_ct)")
+    ap.add_argument("--init-encoder", default="",
+                    help="start the encoder from train/seq_pretrain.py's encoder.safetensors (licence-clean: "
+                         "trained on our own renders only)")
     ap.add_argument("--exclude-extra", default="",
                     help="more exclusion lists (comma-separated jsonl: source, id), e.g. seq/contam/exclude_systems.jsonl")
     ap.add_argument("--train-frac", type=float, default=1.0,
@@ -562,6 +608,9 @@ def main():
                     help="Windows: ask the system not to sleep while this run trains")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--stall-minutes", type=float, default=15,
+                    help="stop at once (exit 6) when no step finishes for this long: a hung or starved GPU "
+                         "(run_guard.py; the rerun resumes from last.pt; 0 = off)")
     ap.add_argument("--max-minutes", type=float, default=0,
                     help="save and stop after this long (a slot of a shared job queue); rerun to continue")
     ap.add_argument("--aug", choices=["auto", "cpu", "gpu"], default="auto",
@@ -619,10 +668,16 @@ def main():
     if a.init:
         from primavista.seq.model import load
         model.load_state_dict(load(a.init).state_dict(), strict=False)
+    if a.pretrained and a.init_encoder:
+        raise SystemExit("--pretrained and --init-encoder are two different starts: give one")
     if a.pretrained and not os.path.exists(os.path.join(a.run, "last.pt")):
         n = init_convnext(model, a.pretrained)
         if main_proc:
             print(f"encoder from {os.path.basename(a.pretrained)}: {n} tensors", flush=True)
+    if a.init_encoder and not os.path.exists(os.path.join(a.run, "last.pt")):
+        n = init_encoder(model, a.init_encoder)
+        if main_proc:
+            print(f"encoder from {os.path.basename(a.init_encoder)}: {n} tensors", flush=True)
     if device.type == "cuda" and a.channels_last:
         model.channels_last()
     ema = SeqReader(cfg).to(device)
@@ -712,6 +767,9 @@ def main():
     peak_gb, over_mem, gb, mem = 0.0, False, None, None
     t_start = time.time()
     t0, seen_tok, loss_acc, n_acc = time.time(), 0, 0.0, 0
+    beat = [time.time()]
+    stall = (run_guard.stall_watchdog(beat, 60 * a.stall_minutes) if a.stall_minutes
+             else threading.Event())
     while step < a.steps:
         for g in opt.param_groups:
             g["lr"] = lr_at(step, a)
@@ -772,6 +830,7 @@ def main():
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         step += 1
+        beat[0] = time.time()
         if step in (1, 10, 50):
             mem_note(f"at step {step}")
         with torch.no_grad():
@@ -805,7 +864,7 @@ def main():
         if main_proc and (step % a.eval_every == 0 or step == a.steps):
             te = time.time()
             try:
-                r = evaluate(ema, vals, device, bs=eval_bs, amp=amp)
+                r = evaluate(ema, vals, device, bs=eval_bs, amp=amp, beat=beat)
             except RuntimeError as e:
                 if not is_oom(e) or eval_bs == 1:
                     raise
@@ -842,6 +901,7 @@ def main():
                 print(f"stopping at step {step} ({why}); rerun to continue", flush=True)
             break
     watchdog.set()
+    stall.set()
     if world > 1:
         dist.barrier()
         dist.destroy_process_group()

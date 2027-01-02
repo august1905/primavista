@@ -26,7 +26,9 @@ GPU memory with READ_GPU_GB left free, and when the evaluation is done it is
 told (a REPLAN file: it saves and exits with code 5) and rerun with the whole GPU.
 Readings run outside the CPU job queue (they wait for that GPU memory and
 MIN_AVAIL_GB of host memory); scoring and other CPU jobs go through the shared
-queue (--gate). A file named PAUSE in the root holds it before its next job. Stopping it
+queue (--gate). A file named PAUSE in the root holds it before its next job; the
+ladder writes one itself when a run stalls (a hung GPU: no progress in its log for
+STALL_S) three times in a row at the same place (run_guard.py). Stopping it
 at any time loses at most 500 training steps: rerun the same command and every
 job continues where it stopped (state.json; each training run resumes from its
 last.pt; readings skip the systems already read). Log: <root>/ladder.log;
@@ -41,6 +43,9 @@ import subprocess
 import sys
 import threading
 import time
+import types
+
+import run_guard
 
 GPU_FREE_MB = 2500
 READ_GPU_GB = 2.2       # a reading (2 workers) or the fusion on the GPU beside a training run (measured 1.4-2 GB)
@@ -48,6 +53,8 @@ MIN_AVAIL_GB = 3.0      # host memory a GPU job waits for before it starts (the 
 TRAIN_AVAIL_GB = 3.5    # ... a training run (it holds ~3.3 GB with its loader)
 START_GRACE_S = 90      # after starting a GPU job, the next waits this long (memory is taken at start)
 POLL_S = 20             # how often a waiting GPU job looks again
+STALL_S = 20 * 60       # a training run whose log.jsonl has not changed this long is killed (exit 6): a hung GPU
+STALL_RERUNS = 2        # ... and rerun at once at most this many times in a row; then the ladder holds (PAUSE)
 SLOW_X = 2.0            # readings wait while the run training beside them is this much slower than its best
 BELOW_NORMAL = 0x00004000 if os.name == "nt" else 0     # readings' CPU priority: training's loader goes first
 EFF_BATCH = 32          # systems per optimizer step (micro-batch 16 x 2)
@@ -64,6 +71,65 @@ LR = {"small_ct": 6e-4, "pilot_ct": 5e-4, "base_ct": 3e-4, "tiny": 1e-3}
 SMOKE_RUNS = [("pilot", "tiny", False, 1.0, "smoke"), ("small_q", "tiny", False, 0.5, "smoke")]
 EVAL_HOURS = 0.35       # reserved per reading of 500 systems (the pilot's: x4)
 DEV_N = 500
+
+
+def logged_step(log_path):
+    """The highest training step a run's log.jsonl records (-1: none)."""
+    best = -1
+    try:
+        with open(log_path, encoding="utf-8") as f:
+            for x in f:
+                if '"step"' in x and '"eval"' not in x:
+                    try:
+                        best = max(best, int(json.loads(x).get("step", -1)))
+                    except (ValueError, AttributeError):
+                        pass
+    except OSError:
+        pass
+    return best
+
+
+def _windows_battery():
+    """psutil.sensors_battery's answer from GetSystemPowerStatus (no psutil): None
+    when there is no battery; power_plugged None when Windows can't tell."""
+    import ctypes
+
+    class SPS(ctypes.Structure):
+        _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte),
+                    ("BatteryLifePercent", ctypes.c_ubyte), ("SystemStatusFlag", ctypes.c_ubyte),
+                    ("BatteryLifeTime", ctypes.c_ulong), ("BatteryFullLifeTime", ctypes.c_ulong)]
+    st = SPS()
+    if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st)) or st.BatteryFlag & 128:
+        return None
+    return types.SimpleNamespace(power_plugged={0: False, 1: True}.get(st.ACLineStatus))
+
+
+def on_battery(sensor=None):
+    """Is the machine running on its battery? GPU work then drains it, and on 1 Jan
+    2027 a run hung when the laptop switched to battery. sensor: psutil's
+    sensors_battery (or the same from Windows without psutil). No battery, or no
+    way to tell: False (treated as plugged in)."""
+    if sensor is None:
+        try:
+            import psutil
+            sensor = psutil.sensors_battery
+        except ImportError:
+            sensor = _windows_battery if os.name == "nt" else (lambda: None)
+    try:
+        b = sensor()
+    except Exception:
+        return False
+    return b is not None and getattr(b, "power_plugged", None) is False
+
+
+def stall_rule(stalls, stall_step, reached):
+    """After a run stopped as stalled: (stalls in a row, the step it stalled near,
+    hold?). A run that got past the step of its last stall starts a new count;
+    after STALL_RERUNS reruns in a row the ladder holds for a person."""
+    if reached > stall_step:
+        stalls = 0
+    stalls += 1
+    return stalls, max(stall_step, reached), stalls > STALL_RERUNS
 
 
 class Ladder:
@@ -203,26 +269,32 @@ class Ladder:
             return 99999
 
     def wait_gpu(self, allow_mb=0, need_free_mb=0, ram_gb=0.0):
-        """Until there is no PAUSE file, ram_gb of host memory is available and the
-        GPU is free: at most GPU_FREE_MB + allow_mb in use (no game, no other run;
-        allow_mb: our own evaluation beside it), or with need_free_mb > 0, that much
-        of the GPU's memory unused (a reading beside our own training run)."""
+        """Until there is no PAUSE file, the machine is on mains power (on_battery),
+        ram_gb of host memory is available and the GPU is free: at most
+        GPU_FREE_MB + allow_mb in use (no game, no other run; allow_mb: our own
+        evaluation beside it), or with need_free_mb > 0, that much of the GPU's
+        memory unused (a reading beside our own training run). Each new reason to
+        wait is logged once."""
         if self.a.smoke:
             return
-        waited = False
+        waited, said = False, None
         while True:
             pause = os.path.exists(os.path.join(self.root, "PAUSE"))
+            battery = not pause and on_battery()
             good, why = self.gpu_ok(allow_mb, need_free_mb, ram_gb)
-            if not pause and good:
+            if not pause and not battery and good:
                 time.sleep(30)
-                if self.gpu_ok(allow_mb, need_free_mb, ram_gb)[0]:
+                if self.gpu_ok(allow_mb, need_free_mb, ram_gb)[0] and not on_battery():
                     if waited:
                         self.log("GPU free again")
                     return
                 continue
-            if not waited:
-                self.log("PAUSE file present: waiting" if pause else f"waiting ({why})")
-                waited = True
+            reason = ("PAUSE file present: waiting" if pause else "on battery: waiting" if battery
+                      else f"waiting ({why})")
+            if reason.split(" (")[0] != (said or "").split(" (")[0]:
+                self.log(reason)
+                said = reason
+            waited = True
             time.sleep(20)
 
     def gpu_ok(self, allow_mb=0, need_free_mb=0, ram_gb=0.0):
@@ -317,8 +389,11 @@ class Ladder:
                 self.log(f"side job done: {os.path.basename(self.reduced_run)} reruns with the whole GPU")
                 self.reduced_run = None
 
-    def gpu_job(self, name, cmd, cwd=None, allow_mb=0, ram_gb=0.0, on_start=None):
-        """Run a training job in the foreground; its time counts toward the budget. -> exit code."""
+    def gpu_job(self, name, cmd, cwd=None, allow_mb=0, ram_gb=0.0, on_start=None, stall_log=None):
+        """Run a training job in the foreground; its time counts toward the budget.
+        stall_log: the run's log.jsonl; when it has not changed for STALL_S seconds the
+        job's whole process tree is killed (run_guard.wait_watching: a hung GPU, which
+        the trainer's own stall guard may not catch). -> exit code (run_guard.STALL_EXIT then)."""
         out = os.path.join(self.root, "logs")
         os.makedirs(out, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S")
@@ -331,7 +406,12 @@ class Ladder:
                 f.write(str(p.pid))
             if on_start:
                 on_start()
-            rc = p.wait()
+            if stall_log:
+                rc, _ = run_guard.wait_watching(
+                    p, stall_log, STALL_S, on_stall=lambda idle: self.log(
+                        f"{name}: no progress in its log for {idle / 60:.0f} min: killing it (a hung GPU)"))
+            else:
+                rc = p.wait()
         hours = (time.time() - t0) / 3600
         with self.lock:
             self.state["gpu_hours"] = self.state.get("gpu_hours", 0.0) + hours
@@ -534,6 +614,7 @@ class Ladder:
         # every run trains on the shard list pinned when the first one (the pilot) starts
         train = self.pinned()
         workers, tries, ooms = 1, 0, 0
+        stalls, stall_step = 0, -1
         while True:
             with self.lock:     # beside an evaluation: less GPU memory, until the evaluation says REPLAN
                 beside = self.side_live > 0   # only a side job a decision waits on shares the GPU
@@ -553,7 +634,7 @@ class Ladder:
                 self.training_from = sum(1 for _ in open(lp, encoding="utf-8")) if os.path.exists(lp) else 0
                 self.training_run = run
             rc = self.gpu_job(f"train_{name}", cmd, allow_mb=int(READ_GPU_GB * 1024) if beside else 0,
-                              ram_gb=TRAIN_AVAIL_GB, on_start=on_start)
+                              ram_gb=TRAIN_AVAIL_GB, on_start=on_start, stall_log=os.path.join(run, "log.jsonl"))
             self.training_run = None
             with self.lock:
                 self.reduced_run = None
@@ -569,6 +650,18 @@ class Ladder:
                 return True
             if rc == 5:                # REPLAN: saved; rerun at once with the GPU memory it may now have
                 continue
+            if rc == run_guard.STALL_EXIT:
+                stalls, stall_step, hold = stall_rule(stalls, stall_step, logged_step(lp))
+                if not hold:
+                    self.log(f"{name}: stalled (a hung GPU); rerun {stalls} of {STALL_RERUNS} from its last.pt")
+                    continue
+                msg = (f"{name}: stalled {stalls} times in a row near step {stall_step}; the ladder holds "
+                       f"(PAUSE) until a person looks at the GPU and deletes the PAUSE file")
+                self.log(msg)
+                with open(os.path.join(self.root, "PAUSE"), "w", encoding="utf-8") as f:
+                    f.write(msg + "\n")
+                stalls = 0
+                continue                # (started() waits while the PAUSE file is there)
             if rc == 4 and ooms < 6:   # out of GPU memory: rerun at once, the batch in more pieces
                 ooms += 1
                 self.log(f"{name}: out of GPU memory; resuming with more pieces per batch")

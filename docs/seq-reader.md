@@ -303,6 +303,20 @@ checks the job's RAM (data-loader workers included) every 10 steps, logs it ever
 and saves and stops above the limit; a watchdog thread kills the job within seconds 15%
 above it, wherever it is (loading, a step slowed by paging).
 
+**A hung GPU.** On 1 Jan 2027 a run stopped making progress for an hour after the laptop
+switched to battery: the GPU showed 99 % use at low clocks, one CPU core spun, and no
+step finished, so nothing failed and nothing stopped it. Two guards now (`train/run_guard.py`):
+the trainers' own thread exits with code 6 when no step (or evaluation batch) has finished
+for `--stall-minutes` (default 15); it cannot save, since the weights live in the stuck
+CUDA context, so the rerun resumes from `last.pt`. Because a thread only runs if the stuck
+call released Python's lock, the ladder also watches each run's `log.jsonl` and kills the
+whole process tree when it has not changed for 20 minutes. Either way the ladder reruns
+the run at once, at most twice in a row without getting past the step where it stalled;
+after that it writes its `PAUSE` file and waits for a person.
+GPU jobs also wait while the laptop runs on its battery (`on_battery` in the ladder:
+psutil's battery sensor, or Windows' power status without psutil; no battery counts as
+plugged in).
+
 **GPU work stays out of the CPU job queue.** The shared queue caps each job's committed
 memory at 6 GB. By the same driver accounting, a CUDA process's GPU memory counts against
 that cap. The pilot's first gated reading (2 CUDA workers) failed on 967 of 1,438 systems

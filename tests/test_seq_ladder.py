@@ -68,7 +68,7 @@ def test_a_run_training_beside_a_decision_job_gets_the_whole_gpu_after_it(tmp_pa
     a, lad = _ladder(tmp_path, monkeypatch)
     budgets = []
 
-    def gpu_job(name, cmd, cwd=None, allow_mb=0, ram_gb=0.0, on_start=None):
+    def gpu_job(name, cmd, cwd=None, allow_mb=0, ram_gb=0.0, on_start=None, stall_log=None):
         run = cmd[cmd.index("--run") + 1]
         budget = float(cmd[cmd.index("--gpu-budget-gb") + 1]) if "--gpu-budget-gb" in cmd else 0.0
         budgets.append((budget, allow_mb))
@@ -98,7 +98,7 @@ def test_held_readings_leave_the_run_the_whole_gpu(tmp_path, monkeypatch):
     a, lad = _ladder(tmp_path, monkeypatch)
     budgets, release = [], threading.Event()
 
-    def gpu_job(name, cmd, cwd=None, allow_mb=0, ram_gb=0.0, on_start=None):
+    def gpu_job(name, cmd, cwd=None, allow_mb=0, ram_gb=0.0, on_start=None, stall_log=None):
         budgets.append(float(cmd[cmd.index("--gpu-budget-gb") + 1]) if "--gpu-budget-gb" in cmd else 0.0)
         with open(os.path.join(cmd[cmd.index("--run") + 1], "log.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"eval": {"step": 20}}) + "\n")
@@ -202,3 +202,75 @@ def test_extra_exclusions_are_pinned_when_a_run_first_starts(tmp_path, monkeypat
     assert lad.exclude_extra(new) == [lst]                   # pinned: the same on every launch
     cmd = lad.train_cmd(new, "tiny", 10, False, 1.0, "@pinned.txt")
     assert cmd[cmd.index("--exclude-extra") + 1] == lst
+
+
+def test_a_stalled_run_is_rerun_twice_then_the_ladder_holds(tmp_path, monkeypatch):
+    """A run stopped as stalled (exit 6: no step for STALL_S) is rerun at once; after
+    STALL_RERUNS reruns in a row that get no further, the ladder writes its PAUSE
+    file and the next launch waits for a person. The log watch covers every run."""
+    a, lad = _ladder(tmp_path, monkeypatch)
+    calls, paused = [], []
+
+    def gpu_job(name, cmd, cwd=None, allow_mb=0, ram_gb=0.0, on_start=None, stall_log=None):
+        run = cmd[cmd.index("--run") + 1]
+        assert stall_log == os.path.join(run, "log.jsonl")
+        calls.append(name)
+        paused.append(os.path.exists(os.path.join(a.root, "PAUSE")))
+        with open(stall_log, "a", encoding="utf-8") as f:
+            if len(calls) <= 3:
+                f.write(json.dumps({"step": 4050}) + "\n")      # hangs at the same place each time
+                return L.run_guard.STALL_EXIT
+            f.write(json.dumps({"eval": {"step": 20}}) + "\n")
+        return 0
+    monkeypatch.setattr(lad, "gpu_job", gpu_job)
+    assert lad.train_run("small_q", "tiny", False, 0.5, 20, {"tiny": {"pieces": 1}})
+    assert len(calls) == 4 and paused == [False, False, False, True]
+    with open(os.path.join(a.root, "PAUSE"), encoding="utf-8") as f:
+        assert "stalled 3 times in a row near step 4050" in f.read()
+
+
+def test_stalls_that_make_progress_start_a_new_count():
+    assert L.stall_rule(0, -1, 4050) == (1, 4050, False)
+    assert L.stall_rule(1, 4050, 4050) == (2, 4050, False)
+    assert L.stall_rule(2, 4050, 4050) == (3, 4050, True)
+    assert L.stall_rule(2, 4050, 4600) == (1, 4600, False)      # got past the last stall: a new count
+
+
+def test_logged_step_reads_the_highest_training_step(tmp_path):
+    p = tmp_path / "log.jsonl"
+    assert L.logged_step(str(p)) == -1
+    p.write_text("\n".join(json.dumps(r) for r in [{"memory_plan": {"pieces": 4}}, {"step": 50, "loss": 1.0},
+                                                   {"step": 100, "loss": 0.9}, {"eval": {"step": 2500}},
+                                                   {"step": 80, "loss": 1.0}]) + "\n")
+    assert L.logged_step(str(p)) == 100
+
+
+def test_on_battery_reads_the_sensor():
+    plugged = types.SimpleNamespace(power_plugged=True, percent=80)
+    unplugged = types.SimpleNamespace(power_plugged=False, percent=52)
+    unknown = types.SimpleNamespace(power_plugged=None, percent=52)
+
+    def broken():
+        raise RuntimeError("no sensor")
+    assert L.on_battery(lambda: unplugged)
+    assert not L.on_battery(lambda: plugged)
+    assert not L.on_battery(lambda: None)          # no battery: a desktop
+    assert not L.on_battery(lambda: unknown)       # can't tell: treated as plugged in
+    assert not L.on_battery(broken)
+
+
+def test_gpu_jobs_wait_while_on_battery(tmp_path, monkeypatch):
+    """A GPU job waits while the laptop runs on its battery (logged once), and
+    starts when it is plugged in again."""
+    monkeypatch.setenv("PRIMAVISTA_DATA", str(tmp_path))
+    a = types.SimpleNamespace(root=str(tmp_path / "ladder"), smoke=False, code=".", gpu_python="python",
+                              pretrained="x")
+    lad = L.Ladder(a)
+    monkeypatch.setattr(lad, "gpu_ok", lambda *x, **k: (True, "GPU 0 MB in use"))
+    sensor = iter([True] * 5 + [False] * 10)
+    monkeypatch.setattr(L, "on_battery", lambda sensor_fn=None: next(sensor))
+    monkeypatch.setattr(L.time, "sleep", lambda s: None)
+    logs = []
+    monkeypatch.setattr(lad, "log", logs.append)
+    lad.wait_gpu()
+    assert logs == ["on battery: waiting", "GPU free again"]
